@@ -40,11 +40,11 @@ from bs4.formatter import HTMLFormatter
 from a11y_common import (
     BASE_FONT_PX,
     FIRST_HEADING_LEVEL,
-    GENERIC_LINK_TEXT,
     contrast,
     font_px as css_font_px,
     is_bold_weight,
     is_large_text as wcag_large,
+    link_findings,
     luminance,
     min_contrast,
     parse_color,
@@ -206,14 +206,21 @@ def fix_base(soup, cfg, rep):
     if n:
         rep.append(f"[fix] role=\"presentation\" su {n} tabelle di layout")
 
-    generic = GENERIC_LINK_TEXT
+    # Link: nome accessibile calcolato in a11y_common, come negli altri script.
+    # Unica correzione automatica: togliere un aria-label identico al testo
+    # visibile (il nome letto resta lo stesso). Testi e aria-label descrittivi
+    # li sceglie una persona: qui vengono solo segnalati.
+    removed = 0
     for a in soup.find_all("a"):
-        txt = a.get_text(" ", strip=True).lower()
-        imgs_alt = [i.get("alt", "") for i in a.find_all("img")]
-        if not txt and not any(imgs_alt) and not a.get("aria-label"):
-            rep.append(f"[rivedi] link senza nome accessibile: {a.get('href', '')[:60]}")
-        elif txt in generic:
-            rep.append(f"[rivedi] testo link generico \"{txt}\": {a.get('href', '')[:60]}")
+        href = a.get("href", "")[:60]
+        for f in link_findings(a):
+            if f.code == "redundant-aria-label":
+                del a["aria-label"]
+                removed += 1
+            else:
+                rep.append(f"[rivedi] {f.message}: {href}")
+    if removed:
+        rep.append(f"[fix] aria-label identico al testo del link rimosso da {removed} link (ridondante)")
 
 
 def shift_headings(soup, rep, target=FIRST_HEADING_LEVEL):

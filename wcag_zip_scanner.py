@@ -27,12 +27,12 @@ from bs4 import BeautifulSoup, Comment, NavigableString
 from a11y_common import (
     BASE_FONT_PX,
     DARK_MODE_CSS,
-    GENERIC_LINK_TEXT,
     HTML_SUFFIXES,
     contrast,
     decode_html,
     font_px,
     is_bold_weight,
+    link_findings,
     min_contrast,
     parse_color,
     style_dict,
@@ -44,6 +44,7 @@ MAX_ENTRY_BYTES = 50 * 1024 * 1024   # skip ZIP entries bigger than this
 MAX_ZIP_DEPTH = 10                   # and ZIPs nested deeper than this
 BOLD_TAGS = {"b", "strong", "th", "h1", "h2", "h3", "h4", "h5", "h6"}
 SKIP_TEXT_IN = {"style", "script", "head", "title"}
+SEVERITY = {"error": "ERROR", "warning": "WARNING", "info": "INFO"}
 
 
 class Scan:
@@ -149,15 +150,11 @@ class Scan:
                 self.add(location, "ERROR", "Image missing alt", img)
 
     def check_links(self, soup, location):
+        # The accessible name is worked out in a11y_common, as in the other tools.
         for a in soup.find_all("a"):
-            text = a.get_text(" ", strip=True)
-            aria = a.get("aria-label", "").strip()
-            img_alt = " ".join(i.get("alt", "") for i in a.find_all("img")).strip()
-            name = (aria or text or img_alt).strip()
-            if not name:
-                self.add(location, "ERROR", "Link without accessible name", a)
-            elif name.lower() in GENERIC_LINK_TEXT:
-                self.add(location, "WARNING", "Generic accessible name", name)
+            for f in link_findings(a):
+                evidence = f"{f.detail} | {a}" if f.detail else a
+                self.add(location, SEVERITY[f.severity], f.issue, evidence)
 
     def check_css_contrast(self, soup, location):
         for style_tag in soup.find_all("style"):

@@ -136,14 +136,301 @@ DARK_MODE_CSS = re.compile(r"@media[^{]*prefers-color-scheme\s*:\s*dark", re.I)
 
 
 # --------------------------------------------------------------- links
+#
+# One way to work out a link's accessible name, used by every script. It
+# reads both the Beautiful Soup tree (scanner, fixer) and the small tree of
+# check_email_a11y.py, so the tools never disagree about whether a link has
+# a name. Order, as in the W3C accessible name computation:
+#   aria-labelledby > aria-label > content (text and alt of images) > title
 
+# Link text that says nothing about the destination on its own. WCAG 2.4.4
+# accepts it when the surrounding sentence makes the purpose clear, so it is
+# a warning to review, never "link without accessible name".
 GENERIC_LINK_TEXT = {
-    "clicca qui", "clicca", "qui", "scopri", "scopri di più", "scopri di piu",
-    "leggi di più", "leggi di piu", "leggi", "maggiori informazioni", "più info",
-    "piu info", "info", "approfondisci", "vai", "link", "dettagli", "continua",
-    "click here", "here", "read more", "more", "learn more", "details",
+    "clicca qui", "clicca", "qui", "clicca su questo link", "questo link",
+    "scopri", "scopri di più", "scopri di piu", "scopri qui", "scopri ora",
+    "leggi", "leggi di più", "leggi di piu", "leggi tutto", "continua a leggere",
+    "maggiori informazioni", "maggiori info", "più info", "piu info", "info",
+    "informazioni", "approfondisci", "vai", "vai qui", "link", "dettagli",
+    "continua", "pagina dedicata", "questa pagina", "sezione dedicata", "visita",
+    "click here", "click", "here", "this link", "read more", "more", "more info",
+    "learn more", "find out more", "details", "this page", "go",
     ">", ">>", "»", "→",
 }
+
+_INVISIBLE = re.compile("[­͏​-‍⁠﻿]")
+_EDGE_PUNCT = re.compile(r"^[\s.,:;!?…>»›→\-–—]+|[\s.,:;!?…>»›→\-–—]+$")
+_SKIP_STRINGS = {"Comment", "Declaration", "Doctype", "ProcessingInstruction"}
+_NO_TEXT_TAGS = {"script", "style", "head", "title", "template", "noscript"}
+_BLOCK_TAGS = {"address", "article", "blockquote", "body", "caption", "center", "dd",
+               "div", "dl", "dt", "footer", "h1", "h2", "h3", "h4", "h5", "h6",
+               "header", "li", "main", "ol", "p", "section", "table", "tbody",
+               "td", "tfoot", "th", "thead", "tr", "ul"}
+
+
+def norm_text(s):
+    """Whitespace, &nbsp; and invisible characters (&zwnj;, soft hyphen…) collapsed."""
+    return re.sub(r"\s+", " ", _INVISIBLE.sub("", s or "")).strip()
+
+
+def _same(a, b):
+    return norm_text(a).casefold() == norm_text(b).casefold()
+
+
+def _contains(label, visible):
+    """WCAG 2.5.3: does the label contain the visible text (case and edge punctuation ignored)?"""
+    v = _EDGE_PUNCT.sub("", norm_text(visible).casefold())
+    return not v or v in norm_text(label).casefold()
+
+
+def _tag(n):
+    """Tag name of an element, "#text" for text, None for comments and the like.
+
+    Works with Beautiful Soup nodes and with check_email_a11y.Node.
+    """
+    if isinstance(n, str):  # Beautiful Soup string; comments are subclasses
+        return None if type(n).__name__ in _SKIP_STRINGS else "#text"
+    name = getattr(n, "name", None) or getattr(n, "tag", None)
+    return name.lower() if isinstance(name, str) else None
+
+
+def _string(n):
+    return str(n) if isinstance(n, str) else (n.text or "")
+
+
+def _attr(n, key):
+    v = (getattr(n, "attrs", None) or {}).get(key)
+    if isinstance(v, (list, tuple)):
+        v = " ".join(v)
+    return v if v is not None else None
+
+
+def _hidden(n):
+    if (_attr(n, "aria-hidden") or "").strip().lower() == "true" or _attr(n, "hidden") is not None:
+        return True
+    return style_dict(_attr(n, "style")).get("display", "").lower() == "none"
+
+
+def _text(n, out, as_name=True, mark=None):
+    """Append n's text to out.
+
+    as_name: the text a screen reader gets (alt of images, aria-label of
+    nested elements); otherwise only the text printed on screen.
+    mark: an element whose text is wrapped in \x00 … \x01 (see link_context).
+    """
+    kind = _tag(n)
+    if kind is None:
+        return
+    if kind == "#text":
+        out.append(_string(n))
+        return
+    if n is mark:
+        out.append("\x00")
+    if kind in _NO_TEXT_TAGS or (n is not mark and _hidden(n)):
+        pass
+    elif kind == "img":
+        if as_name:
+            out.append(" " + (_attr(n, "alt") or "") + " ")
+    elif kind == "br":
+        out.append(" ")
+    elif as_name and norm_text(_attr(n, "aria-label")):
+        out.append(" " + _attr(n, "aria-label") + " ")
+    else:
+        block = kind in _BLOCK_TAGS
+        if block:
+            out.append(" ")
+        for c in getattr(n, "children", None) or []:
+            _text(c, out, as_name, mark)
+        if block:
+            out.append(" ")
+    if n is mark:
+        out.append("\x01")
+
+
+def text_of(n, as_name=True):
+    """Normalised text of an element's content, as a name (default) or as printed."""
+    out = []
+    for c in getattr(n, "children", None) or []:
+        _text(c, out, as_name)
+    return norm_text("".join(out))
+
+
+def _root(n):
+    while getattr(n, "parent", None) is not None:
+        n = n.parent
+    return n
+
+
+def _by_id(root, wanted):
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        kind = _tag(n)
+        if kind is None or kind == "#text":
+            continue
+        if (_attr(n, "id") or "").strip() == wanted:
+            return n
+        stack.extend(reversed(list(getattr(n, "children", None) or [])))
+    return None
+
+
+def is_link(a):
+    """An <a> with href is a link; <a name="..."> alone is only an anchor."""
+    return _tag(a) == "a" and _attr(a, "href") is not None
+
+
+class LinkName:
+    """The accessible name of a link and where it comes from.
+
+    name     the name a screen reader announces ("" = no name)
+    source   "aria-labelledby", "aria-label", "contenuto", "title" or ""
+    visible  the text the link shows (text only, no alt)
+    content  text plus alt of nested images
+    aria     the aria-label, normalised
+    images   number of <img> inside the link
+    """
+
+    __slots__ = ("name", "source", "visible", "content", "aria", "images")
+
+    def __init__(self, name, source, visible, content, aria, images):
+        self.name, self.source = name, source
+        self.visible, self.content, self.aria, self.images = visible, content, aria, images
+
+    def __repr__(self):
+        return f"LinkName({self.name!r}, source={self.source!r})"
+
+
+def link_name(a):
+    """Accessible name of a link, Beautiful Soup tag or check_email_a11y.Node."""
+    visible = text_of(a, as_name=False)
+    content = text_of(a)
+    aria = norm_text(_attr(a, "aria-label"))
+    images = 0
+    stack = list(getattr(a, "children", None) or [])
+    while stack:
+        n = stack.pop()
+        if _tag(n) == "img":
+            images += 1
+        elif _tag(n) not in (None, "#text"):
+            stack.extend(getattr(n, "children", None) or [])
+
+    labelled = ""
+    ids = (_attr(a, "aria-labelledby") or "").split()
+    if ids:
+        root = _root(a)
+        parts = []
+        for i in ids:
+            target = _by_id(root, i)
+            if target is not None:
+                parts.append(norm_text(_attr(target, "aria-label")) or text_of(target))
+        labelled = norm_text(" ".join(parts))
+
+    for name, source in ((labelled, "aria-labelledby"), (aria, "aria-label"),
+                         (content, "contenuto"), (norm_text(_attr(a, "title")), "title")):
+        if name:
+            return LinkName(name, source, visible, content, aria, images)
+    return LinkName("", "", visible, content, aria, images)
+
+
+def is_generic_link_text(text):
+    """True for link text such as "clicca qui", "pagina dedicata", "Scopri di più »"."""
+    t = norm_text(text).casefold()
+    return bool(t) and (t in GENERIC_LINK_TEXT or _EDGE_PUNCT.sub("", t) in GENERIC_LINK_TEXT)
+
+
+def link_context(a, limit=220):
+    """The sentence around a link, so a reviewer can judge whether its purpose is clear."""
+    block = getattr(a, "parent", None)
+    while block is not None and _tag(block) not in _BLOCK_TAGS:
+        block = getattr(block, "parent", None)
+    if block is None:
+        return ""
+    out = []
+    for c in getattr(block, "children", None) or []:
+        _text(c, out, False, mark=a)
+    text = re.sub(r"\s+", " ", _INVISIBLE.sub("", "".join(out)))
+    start, end = text.find("\x00"), text.find("\x01")
+    if start < 0 or end < 0:
+        return ""
+    before = re.split(r"(?<=[.!?])\s", text[:start])[-1]
+    after = re.split(r"(?<=[.!?])(?=\s|$)", text[end + 1:])[0]
+    sentence = norm_text(before + text[start + 1:end] + after)
+    if len(sentence) > limit:
+        sentence = "…" + sentence[-limit:]
+    return sentence
+
+
+class LinkFinding:
+    """One problem with a link. severity: "error", "warning" or "info".
+
+    message is in Italian (checker and fixer); issue is the short English
+    title the scanner writes to its CSV.
+    """
+
+    __slots__ = ("severity", "wcag", "code", "message", "issue", "detail")
+
+    def __init__(self, severity, wcag, code, message, issue, detail=""):
+        self.severity, self.wcag, self.code = severity, wcag, code
+        self.message, self.issue, self.detail = message, issue, detail
+
+    def __repr__(self):
+        return f"LinkFinding({self.severity}, {self.code}, {self.message!r})"
+
+
+def link_findings(a):
+    """Accessible-name problems of one link (empty list for <a> without href)."""
+    if not is_link(a):
+        return []
+    ln = link_name(a)
+    found = []
+
+    if not ln.name:
+        if ln.images and not ln.visible:
+            found.append(LinkFinding(
+                "error", "2.4.4", "missing-name",
+                "Link con sola immagine e alt vuoto/mancante: metti un alt che descriva la destinazione",
+                "Link without accessible name (image without alt)"))
+        else:
+            found.append(LinkFinding(
+                "error", "2.4.4", "missing-name",
+                "Link senza nome accessibile (nessun testo, alt, aria-label, aria-labelledby o title)",
+                "Link without accessible name"))
+        return found
+
+    if ln.aria and ln.visible and ln.source == "aria-label":
+        if _same(ln.aria, ln.visible):
+            found.append(LinkFinding(
+                "info", "-", "redundant-aria-label",
+                f'aria-label identico al testo visibile ("{ln.visible}"): ridondante, si può rimuovere '
+                "(lo screen reader legge l'aria-label al posto del testo, qui senza differenze)",
+                "Redundant aria-label (same as the link text)", ln.aria))
+        elif not _contains(ln.aria, ln.visible):
+            found.append(LinkFinding(
+                "warning", "2.5.3", "label-not-in-name",
+                f'aria-label "{ln.aria}" non contiene il testo visibile "{ln.visible}": '
+                "lo screen reader legge solo l'aria-label e chi usa i comandi vocali non trova il link. "
+                "L'aria-label deve contenere il testo visibile",
+                "aria-label does not contain the visible text (Label in Name)",
+                f'aria-label "{ln.aria}", text "{ln.visible}"'))
+    elif ln.source == "aria-labelledby" and ln.visible and not _contains(ln.name, ln.visible):
+        found.append(LinkFinding(
+            "warning", "2.5.3", "label-not-in-name",
+            f'Il nome da aria-labelledby "{ln.name}" non contiene il testo visibile "{ln.visible}"',
+            "aria-labelledby name does not contain the visible text (Label in Name)",
+            f'name "{ln.name}", text "{ln.visible}"'))
+
+    if is_generic_link_text(ln.name):
+        context = link_context(a)
+        where = f' Contesto: "{context}"' if context and not _same(context, ln.name) else ""
+        found.append(LinkFinding(
+            "warning", "2.4.4", "generic-text",
+            f'Testo link generico "{ln.name}": il link ha un nome accessibile, verifica che lo scopo '
+            f"sia chiaro dal contesto (WCAG 2.4.4).{where} — Meglio un testo del link descrittivo "
+            '(es. "informazioni sulle voci presenti in fattura"); in alternativa un aria-label '
+            "descrittivo che contenga il testo visibile",
+            "Generic link text (purpose may be clear from context)",
+            f'"{ln.name}"' + (f' in: "{context}"' if where else "")))
+    return found
 
 
 # --------------------------------------------------------------- headings
