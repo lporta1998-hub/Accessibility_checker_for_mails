@@ -1,603 +1,290 @@
-import zipfile
-import io
+#!/usr/bin/env python3
+"""
+WCAG 2.1 AA scanner for HTML email templates.
+
+Walks a folder, checks every HTML template it finds, loose or inside ZIP
+archives (ZIPs inside ZIPs too), and writes one CSV report: where each
+problem is, how serious it is, what it is and the code that causes it.
+
+Usage:
+  python wcag_zip_scanner.py templates/
+  python wcag_zip_scanner.py templates/ --out report.csv
+
+Requires: pip install -r requirements.txt
+"""
+
+import argparse
 import csv
-import re
-import cssutils
-from pathlib import Path
-from bs4 import BeautifulSoup
+import io
 import logging
+import re
+import zipfile
+from pathlib import Path
+
+import cssutils
+from bs4 import BeautifulSoup, Comment, NavigableString
+
+from a11y_common import (
+    BASE_FONT_PX,
+    DARK_MODE_CSS,
+    GENERIC_LINK_TEXT,
+    HTML_SUFFIXES,
+    contrast,
+    decode_html,
+    font_px,
+    is_bold_weight,
+    min_contrast,
+    parse_color,
+    style_dict,
+)
 
 cssutils.log.setLevel(logging.CRITICAL)
 
-# Set from the command line in __main__: the folder to scan and the report's path.
-ROOT_FOLDER = "."
-OUTPUT_CSV = Path("Accessibility_Report.csv")
-issues = []
-files_scanned = 0
-zip_scanned = 0
-html_scanned = 0
-dark_mode_missing = 0
-GENERIC_LINKS = {
-    'click here',
-    'here',
-    'read more',
-    'more',
-    'learn more',
-    'details',
-    'scopri',
-    'clicca qui',
-    'qui',
-    'maggiori informazioni',
-    'continua'
-}
-UNSUBSCRIBE_WORDS = {
-    'unsubscribe',
-    'disiscrivi',
-    'opt-out',
-    'optout'
-}
-HEX = re.compile(r'#([0-9a-fA-F]{6})')
-
-def add_issue(location, severity, issue, evidence=''):
-
-    issues.append({
-        'Location': location,
-        'Severity': severity,
-        'Issue': issue,
-        'Evidence': str(evidence)[:500]
-    })
-
-def hex_to_rgb(h):
-
-    h = h.lstrip('#')
-
-    return tuple(
-        int(h[i:i + 2], 16)
-        for i in (0, 2, 4)
-    )
+MAX_ENTRY_BYTES = 50 * 1024 * 1024   # skip ZIP entries bigger than this
+MAX_ZIP_DEPTH = 10                   # and ZIPs nested deeper than this
+BOLD_TAGS = {"b", "strong", "th", "h1", "h2", "h3", "h4", "h5", "h6"}
+SKIP_TEXT_IN = {"style", "script", "head", "title"}
 
 
-def lum(color):
+class Scan:
+    """One run: the issues found and what was looked at."""
 
-    vals = []
+    def __init__(self):
+        self.issues = []
+        self.files_scanned = 0
+        self.zip_scanned = 0
+        self.html_scanned = 0
+        self.dark_mode_missing = 0
 
-    for v in color:
+    def add(self, location, severity, issue, evidence=""):
+        self.issues.append({
+            "Location": location,
+            "Severity": severity,
+            "Issue": issue,
+            "Evidence": str(evidence)[:500],
+        })
 
-        v = v / 255.0
+    # ------------------------------------------------------------ walking
 
-        vals.append(
-            v / 12.92
-            if v <= 0.03928
-            else ((v + 0.055) / 1.055) ** 2.4
-        )
+    def scan(self, root):
+        for file in sorted(Path(root).rglob("*")):
+            if not file.is_file():
+                continue
+            self.files_scanned += 1
+            suffix = file.suffix.lower()
+            if suffix == ".zip":
+                self.process_zip(file, str(file))
+            elif suffix in HTML_SUFFIXES:
+                self.audit_bytes(file.read_bytes(), str(file))
 
-    return (
-        0.2126 * vals[0]
-        + 0.7152 * vals[1]
-        + 0.0722 * vals[2]
-    )
-
-
-def contrast(fg, bg):
-
-    l1 = lum(hex_to_rgb(fg))
-    l2 = lum(hex_to_rgb(bg))
-
-    light = max(l1, l2)
-    dark = min(l1, l2)
-
-    return (light + 0.05) / (dark + 0.05)
-
-def html_text(soup):
-
-    return soup.get_text(
-        ' ',
-        strip=True
-    ).lower()
-
-
-def get_bgcolor(element):
-
-    bgcolor = element.get('bgcolor')
-
-    if bgcolor and HEX.match(bgcolor):
-        return bgcolor
-
-    return None
-
-
-def find_inherited_color(el):
-
-    parent = el
-
-    while parent:
-
-        style = parent.get('style', '')
-
-        m = re.search(
-            r'color\s*:\s*(#[0-9A-Fa-f]{6})',
-            style
-        )
-
-        if m:
-            return m.group(1)
-
-        parent = parent.parent
-
-    return None
-
-def check_css_contrast(soup, location):
-
-    for style_tag in soup.find_all('style'):
-
+    def process_zip(self, source, label, depth=0):
+        if depth > MAX_ZIP_DEPTH:
+            self.add(label, "INFO", "ZIP nested too deep, skipped", f"depth {depth}")
+            return
         try:
+            z = zipfile.ZipFile(source)
+        except (zipfile.BadZipFile, OSError) as e:
+            self.add(label, "ERROR", "Corrupt or unreadable ZIP skipped", e)
+            return
+        self.zip_scanned += 1
+        with z:
+            for item in z.infolist():
+                if item.is_dir():
+                    continue
+                current = f"{label} -> {item.filename}"
+                name = item.filename.strip().lower()
+                if not name.endswith((".zip", *HTML_SUFFIXES)):
+                    continue
+                if item.file_size > MAX_ENTRY_BYTES:
+                    self.add(current, "INFO", "ZIP entry too large, skipped", f"{item.file_size} bytes")
+                    continue
+                try:
+                    data = z.read(item.filename)
+                except RuntimeError as e:
+                    reason = "Password-protected" if "password" in str(e).lower() else "Unreadable"
+                    self.add(current, "INFO", f"{reason} ZIP entry skipped", e)
+                    continue
+                except Exception as e:
+                    self.add(current, "INFO", "Unreadable ZIP entry skipped", e)
+                    continue
 
-            sheet = cssutils.parseString(
-                style_tag.string or '',
-                validate=False
-            )
+                if name.endswith(".zip"):
+                    self.process_zip(io.BytesIO(data), current, depth + 1)
+                else:
+                    self.audit_bytes(data, current)
 
+    def audit_bytes(self, data, location):
+        html, encoding = decode_html(data)
+        if encoding != "utf-8":
+            self.add(location, "INFO", f"Not UTF-8, read as {encoding}")
+        self.audit_html(html, location)
+
+    # ------------------------------------------------------------ checks
+
+    def audit_html(self, html, location):
+        self.html_scanned += 1
+        try:
+            soup = BeautifulSoup(html, "html.parser")
+        except Exception as e:
+            self.add(location, "ERROR", "Parser error", e)
+            return
+
+        html_tag = soup.find("html")
+        if html_tag and not html_tag.get("lang"):
+            self.add(location, "WARNING", "Missing lang attribute", "<html>")
+        title = soup.find("title")
+        if not title or not title.get_text(strip=True):
+            self.add(location, "WARNING", "Missing or empty title tag")
+
+        self.check_css_contrast(soup, location)
+        self.check_images(soup, location)
+        self.check_links(soup, location)
+        self.check_text_contrast(soup, location)
+        self.check_vml_buttons(soup, location)
+        self.check_dark_mode(soup, html, location)
+
+    def check_images(self, soup, location):
+        for img in soup.find_all("img"):
+            if not img.has_attr("alt"):
+                self.add(location, "ERROR", "Image missing alt", img)
+
+    def check_links(self, soup, location):
+        for a in soup.find_all("a"):
+            text = a.get_text(" ", strip=True)
+            aria = a.get("aria-label", "").strip()
+            img_alt = " ".join(i.get("alt", "") for i in a.find_all("img")).strip()
+            name = (aria or text or img_alt).strip()
+            if not name:
+                self.add(location, "ERROR", "Link without accessible name", a)
+            elif name.lower() in GENERIC_LINK_TEXT:
+                self.add(location, "WARNING", "Generic accessible name", name)
+
+    def check_css_contrast(self, soup, location):
+        for style_tag in soup.find_all("style"):
+            try:
+                sheet = cssutils.parseString(style_tag.string or "", validate=False)
+            except Exception:
+                continue
             for rule in sheet:
-
                 if rule.type != rule.STYLE_RULE:
                     continue
+                props = {p.name.lower(): p.value for p in rule.style}
+                fg = parse_color(props.get("color"))
+                bg = parse_color(props.get("background-color") or props.get("background"))
+                if not (fg and bg):
+                    continue
+                px = font_px(props.get("font-size")) or BASE_FONT_PX
+                needed = min_contrast(px, is_bold_weight(props.get("font-weight")))
+                ratio = contrast(fg, bg)
+                if ratio < needed:
+                    self.add(location, "WARNING",
+                             f"Low CSS contrast ({ratio:.2f}:1, needs {needed:g}:1)",
+                             rule.selectorText)
 
-                color = None
-                background = None
+    def check_text_contrast(self, soup, location):
+        """Every piece of text against the colours it really inherits."""
+        cache = {}
 
-                for prop in rule.style:
-
-                    if prop.name == 'color':
-
-                        m = HEX.search(prop.value)
-
-                        if m:
-                            color = "#" + m.group(1)
-
-                    elif prop.name in (
-                        'background',
-                        'background-color'
-                    ):
-
-                        m = HEX.search(prop.value)
-
-                        if m:
-                            background = "#" + m.group(1)
-
-                if color and background:
-
-                    try:
-
-                        ratio = contrast(
-                            color,
-                            background
-                        )
-
-                        if ratio < 4.5:
-
-                            add_issue(
-                                location,
-                                'WARNING',
-                                f'Low CSS contrast ({ratio:.2f}:1)',
-                                rule.selectorText
-                            )
-
-                    except Exception:
-                        pass
-
-        except Exception:
-            pass
-
-def audit_html(html, location):
-
-    global html_scanned
-
-    html_scanned += 1
-
-    try:
-
-        soup = BeautifulSoup(
-            html,
-            'lxml'
-        )
-
-    except Exception as e:
-
-        add_issue(
-            location,
-            'ERROR',
-            'Parser error',
-            e
-        )
-
-        return
-
-    html_tag = soup.find('html')
-
-    if html_tag and not html_tag.get('lang'):
-
-        add_issue(
-            location,
-            'WARNING',
-            'Missing lang attribute',
-            '<html>'
-        )
-
-    if not soup.find('title'):
-
-        add_issue(
-            location,
-            'WARNING',
-            'Missing title tag'
-        )
-
-    check_css_contrast(
-        soup,
-        location
-    )
-
-    # Images
-
-    for img in soup.find_all('img'):
-
-        if not img.has_attr('alt'):
-
-            add_issue(
-                location,
-                'ERROR',
-                'Image missing alt',
-                img
-            )
-
-    # Links
-
-    for a in soup.find_all('a'):
-
-        text = a.get_text(
-            ' ',
-            strip=True
-        )
-
-        aria = a.get(
-            'aria-label',
-            ''
-        )
-
-        img_alt = ' '.join(
-            i.get('alt', '')
-            for i in a.find_all('img')
-        )
-
-        name = (
-            text
-            + ' '
-            + aria
-            + ' '
-            + img_alt
-        ).strip()
-
-        if not name:
-
-            add_issue(
-                location,
-                'ERROR',
-                'Link without accessible name'
-            )
-
-        accessible_name = (
-            aria.strip()
-            or text.strip()
-            or img_alt.strip()
-        ).lower()
-
-        if accessible_name in GENERIC_LINKS:
-
-            add_issue(
-                location,
-                'WARNING',
-                'Generic accessible name',
-                accessible_name
-            )
-
-    # Contrast
-
-    for el in soup.find_all():
-
-        style = el.get('style', '')
-
-        fg = None
-        bg = None
-
-        m = re.search(
-            r'color\s*:\s*(#[0-9A-Fa-f]{6})',
-            style
-        )
-
-        if m:
-            fg = m.group(1)
-
-        m = re.search(
-            r'background(?:-color)?\s*:\s*(#[0-9A-Fa-f]{6})',
-            style
-        )
-
-        if m:
-            bg = m.group(1)
-
-        if not fg:
-            fg = find_inherited_color(el)
-
-        if not bg:
-            bg = get_bgcolor(el)
-
-        if fg and bg:
-
-            try:
-
-                ratio = contrast(
-                    fg,
-                    bg
+        def resolved(tag):
+            # (text colour, background, font px, bold) after inheritance
+            key = id(tag)
+            if key in cache:
+                return cache[key]
+            if tag.parent is None or tag.name == "[document]":
+                value = ("#000000", "#ffffff", BASE_FONT_PX, False)
+            else:
+                fg, bg, px, bold = resolved(tag.parent)
+                st = style_dict(tag.get("style"))
+                own_fg = parse_color(st.get("color"))
+                if not own_fg and tag.name in ("font", "a"):
+                    own_fg = parse_color(tag.get("color"))
+                own_bg = (parse_color(st.get("background-color"))
+                          or parse_color(st.get("background"))
+                          or parse_color(tag.get("bgcolor")))
+                own_px = font_px(st.get("font-size"), px)
+                own_bold = is_bold_weight(st.get("font-weight"))
+                value = (
+                    own_fg or fg,
+                    own_bg or bg,
+                    own_px if own_px is not None else px,
+                    own_bold if own_bold is not None else (bold or tag.name in BOLD_TAGS),
                 )
+            cache[key] = value
+            return value
 
+        seen = set()
+        for text in soup.find_all(string=True):
+            if isinstance(text, Comment) or not isinstance(text, NavigableString):
+                continue
+            sample = " ".join(text.split())
+            parent = text.parent
+            if not sample or parent is None or parent.name in SKIP_TEXT_IN:
+                continue
+            if any(p.name in SKIP_TEXT_IN for p in parent.parents):
+                continue
+            fg, bg, px, bold = resolved(parent)
+            needed = min_contrast(px, bold)
+            ratio = contrast(fg, bg)
+            if ratio < needed and (fg, bg, needed) not in seen:
+                seen.add((fg, bg, needed))
+                self.add(location, "WARNING",
+                         f"Low contrast ({ratio:.2f}:1, needs {needed:g}:1)",
+                         f"{fg} on {bg}, {px:.0f}px{' bold' if bold else ''}: \"{sample[:60]}\"")
+
+    def check_vml_buttons(self, soup, location):
+        for tag in soup.find_all(attrs={"fillcolor": True}):
+            bg = parse_color(tag["fillcolor"])
+            center = tag.find("center")
+            fg = parse_color(style_dict(center.get("style")).get("color")) if center else None
+            if fg and bg:
+                ratio = contrast(fg, bg)
                 if ratio < 4.5:
+                    self.add(location, "WARNING", f"VML button contrast ({ratio:.2f}:1)")
 
-                    add_issue(
-                        location,
-                        'WARNING',
-                        f'Low contrast ({ratio:.2f}:1)'
-                    )
-
-            except Exception:
-                pass
-
-    # VML
-
-    for tag in soup.find_all():
-
-        if not tag.has_attr('fillcolor'):
-            continue
-
-        bg = tag['fillcolor']
-
-        center = tag.find('center')
-
-        if not center:
-            continue
-
-        style = center.get('style', '')
-
-        m = re.search(
-            r'color\s*:\s*(#[0-9A-Fa-f]{6})',
-            style
-        )
-
-        if not m:
-            continue
-
-        fg = m.group(1)
-
-        try:
-
-            ratio = contrast(
-                fg,
-                bg
-            )
-
-            if ratio < 4.5:
-
-                add_issue(
-                    location,
-                    'WARNING',
-                    f'VML button contrast ({ratio:.2f}:1)'
-                )
-
-        except Exception:
-            pass
-
-    # Dark Mode
-
-    html_lower = html.lower()
-
-    dark_mode_features = 0
-    global dark_mode_missing
-
-    if soup.find(
-        'meta',
-        attrs={
-            'name': lambda x:
-            x and x.lower() == 'color-scheme'
+    def check_dark_mode(self, soup, html, location):
+        metas = {
+            (m.get("name") or "").lower()
+            for m in soup.find_all("meta")
         }
-    ):
-        dark_mode_features += 1
+        if not ({"color-scheme", "supported-color-schemes"} & metas or DARK_MODE_CSS.search(html)):
+            self.dark_mode_missing += 1
+            self.add(location, "INFO", "No explicit Dark Mode support found")
 
-    if soup.find(
-        'meta',
-        attrs={
-            'name': lambda x:
-            x and x.lower() == 'supported-color-schemes'
-        }
-    ):
-        dark_mode_features += 1
+    # ------------------------------------------------------------ output
 
-    if '@media (prefers-color-scheme: dark)' in html_lower:
-        dark_mode_features += 1
-
-    if dark_mode_features == 0:
-
-        dark_mode_missing += 1
-        add_issue(
-            location,
-            'INFO',
-            'No explicit Dark Mode support found'
-        )
-
-def process_zip(source, label):
-
-    global zip_scanned
-
-    with zipfile.ZipFile(source) as z:
-
-        for item in z.infolist():
-
-            if item.is_dir():
-                continue
-
-            # data = z.read(
-            #     item.filename
-            # )
-            current = (
-                f'{label} -> {item.filename}'
-            )
-            try:
-                data = z.read(
-                    item.filename
-                )
-            except RuntimeError as e:
-                if "password required" in str(e):
-                    add_issue(
-                        current,
-                        'INFO',
-                        'Password-protected ZIP entry skipped',
-                        e
-                    )
-                    continue
-                raise
-            except Exception as e:
-                add_issue(
-                    current,
-                    'INFO',
-                    'Unreadable ZIP entry skipped',
-                    e
-                )
-                continue
-
-            current = (
-                f'{label} -> {item.filename}'
-            )
-
-            filename = (
-                item.filename
-                .strip()
-                .lower()
-            )
-
-            if filename.endswith('.zip'):
+    def export_csv(self, path):
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=["Location", "Severity", "Issue", "Evidence"])
+            writer.writeheader()
+            writer.writerows(self.issues)
 
 
-
-                try:
-                    nested_zip = io.BytesIO(data)
-                    if not zipfile.is_zipfile(nested_zip):
-                        add_issue(
-                            current,
-                            'INFO',
-                            'Invalid nested ZIP skipped',
-                            item.filename
-                        )
-                        continue
-                    nested_zip.seek(0)
-
-                    zip_scanned += 1
-
-                    process_zip(
-                        nested_zip,
-                        current
-                    )
-
-                except Exception as e:
-
-                    add_issue(
-                        current,
-                        'INFO',
-                        'Nested ZIP skipped',
-                        str(e)
-                    )
-
-                    continue
-
-            elif filename.endswith(
-                (
-                    '.html',
-                    '.htm',
-                    '.xhtml'
-                )
-            ):
-
-                audit_html(
-                    data.decode(
-                        'utf-8',
-                        errors='ignore'
-                    ),
-                    current
-                )
-
-def scan(root):
-
-    global files_scanned
-
-    for file in Path(root).rglob('*'):
-
-        if not file.is_file():
-            continue
-
-        files_scanned += 1
-
-        if file.suffix.lower() == '.zip':
-
-            process_zip(
-                file,
-                str(file)
-            )
-
-def export_csv():
-
-    with open(
-        OUTPUT_CSV,
-        'w',
-        newline='',
-        encoding='utf-8'
-    ) as f:
-
-        writer = csv.DictWriter(
-            f,
-            fieldnames=[
-                'Location',
-                'Severity',
-                'Issue',
-                'Evidence'
-            ]
-        )
-
-        writer.writeheader()
-        writer.writerows(issues)
-
-if __name__ == '__main__':
-
-    import argparse
-
+def main(argv=None):
     parser = argparse.ArgumentParser(
-        description='Scan a folder (and nested ZIP files) for HTML email templates and write a WCAG CSV report.'
+        description="Scan a folder (loose HTML and nested ZIP files) for email templates "
+                    "and write a WCAG 2.1 AA CSV report."
     )
-    parser.add_argument('folder', help='folder to scan')
-    parser.add_argument(
-        '--out',
-        help='CSV report path (default: Accessibility_Report.csv inside the folder)'
-    )
-    args = parser.parse_args()
+    parser.add_argument("folder", type=Path, help="folder to scan")
+    parser.add_argument("--out", type=Path,
+                        help="CSV report path (default: Accessibility_Report.csv inside the folder)")
+    args = parser.parse_args(argv)
+    if not args.folder.is_dir():
+        parser.error(f"not a folder: {args.folder}")
+    out = args.out or args.folder / "Accessibility_Report.csv"
 
-    ROOT_FOLDER = args.folder
-    OUTPUT_CSV = Path(args.out) if args.out else Path(ROOT_FOLDER) / 'Accessibility_Report.csv'
+    scan = Scan()
+    scan.scan(args.folder)
+    scan.export_csv(out)
 
-    scan(ROOT_FOLDER)
+    print("Scan completed")
+    print(f"Files scanned: {scan.files_scanned}")
+    print(f"ZIP scanned: {scan.zip_scanned}")
+    print(f"HTML audited: {scan.html_scanned}")
+    print(f"Dark Mode missing: {scan.dark_mode_missing}")
+    print(f"Total issues: {len(scan.issues)}")
+    print(f"Report: {out}")
+    return scan
 
-    print(f'Total issues: {len(issues)}')
 
-    export_csv()
-
-    print()
-    print('Scan completed')
-    print(f'Files scanned: {files_scanned}')
-    print(f'ZIP scanned: {zip_scanned}')
-    print(f'HTML audited: {html_scanned}')
-    print(f'Report: {OUTPUT_CSV}')
-    print(f'Dark Mode missing: {dark_mode_missing}')
+if __name__ == "__main__":
+    main()

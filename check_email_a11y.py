@@ -2,13 +2,23 @@
 """
 Controllo accessibilità WCAG 2.1 AA per template email HTML.
 Avvio: python check_email_a11y.py
-Solo libreria standard (tkinter + html.parser), nessuna installazione.
+Solo libreria standard (tkinter + html.parser), nessuna installazione:
+basta tenere a11y_common.py nella stessa cartella.
 """
 
 import re
-import tkinter as tk
-from tkinter import scrolledtext
 from html.parser import HTMLParser
+
+from a11y_common import (
+    BASE_FONT_PX,
+    FIRST_HEADING_LEVEL,
+    GENERIC_LINK_TEXT,
+    contrast,
+    font_px,
+    is_bold_weight,
+    min_contrast,
+    parse_color,
+)
 
 # PARSER (albero DOM minimo)
 
@@ -158,20 +168,6 @@ def parse(html):
 
 # UTILITÀ
 
-GENERIC_LINK_TEXT = {
-    "clicca qui", "clicca", "qui", "scopri", "scopri di più", "scopri di piu",
-    "leggi di più", "leggi di piu", "leggi", "maggiori informazioni", "più info",
-    "piu info", "info", "approfondisci", "vai", "link", "dettagli", "continua",
-    "click here", "here", "read more", "more", "learn more", ">", ">>", "»", "→",
-}
-
-NAMED_COLORS = {
-    "white": "#ffffff", "black": "#000000", "red": "#ff0000", "green": "#008000",
-    "blue": "#0000ff", "gray": "#808080", "grey": "#808080", "silver": "#c0c0c0",
-    "yellow": "#ffff00", "orange": "#ffa500", "navy": "#000080", "maroon": "#800000",
-}
-
-
 def norm(s):
     return re.sub(r"\s+", " ", s or "").strip()
 
@@ -182,42 +178,6 @@ def style_prop(node, prop):
         return None
     m = re.search(r"(?:^|;)\s*" + re.escape(prop) + r"\s*:\s*([^;]+)", style, re.I)
     return re.sub(r"!important", "", m.group(1), flags=re.I).strip() if m else None
-
-
-def parse_color(v):
-    if not v:
-        return None
-    v = NAMED_COLORS.get(v.strip().lower(), v.strip().lower())
-    m = re.fullmatch(r"#([0-9a-f]{3})", v)
-    if m:
-        return tuple(int(c * 2, 16) for c in m.group(1))
-    m = re.search(r"#([0-9a-f]{6})\b", v)
-    if m:
-        h = m.group(1)
-        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
-    m = re.search(r"rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?", v)
-    if m:
-        if m.group(4) is not None and float(m.group(4)) < 1:
-            return None
-        return tuple(int(m.group(i)) for i in (1, 2, 3))
-    return None
-
-
-def luminance(rgb):
-    def f(c):
-        c /= 255
-        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
-    r, g, b = rgb
-    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
-
-
-def contrast(a, b):
-    l1, l2 = sorted((luminance(a), luminance(b)), reverse=True)
-    return (l1 + 0.05) / (l2 + 0.05)
-
-
-def to_hex(c):
-    return "#" + "".join(f"{x:02x}" for x in c)
 
 
 def inherited(node, getter):
@@ -241,21 +201,25 @@ def get_bg(n):
             or parse_color(n.attrs.get("bgcolor")))
 
 
-def get_font_px(n):
-    v = style_prop(n, "font-size")
-    if not v:
-        return None
-    m = re.match(r"([\d.]+)\s*(px|pt)?", v, re.I)
-    if not m:
-        return None
-    num = float(m.group(1))
-    return num * 4 / 3 if (m.group(2) or "").lower() == "pt" else num
+def get_font_px(node):
+    """Dimensione effettiva in px: %, em e rem sono relativi al genitore."""
+    chain = []
+    n = node
+    while n is not None and n.tag != "#root":
+        chain.append(n)
+        n = n.parent
+    px = BASE_FONT_PX
+    for n in reversed(chain):
+        own = font_px(style_prop(n, "font-size"), px)
+        if own is not None:
+            px = own
+    return px
 
 
 def is_bold(n):
-    w = style_prop(n, "font-weight")
-    if w:
-        return w in ("bold", "bolder") or (w.isdigit() and int(w) >= 700)
+    w = is_bold_weight(style_prop(n, "font-weight"))
+    if w is not None:
+        return w
     if n.tag in ("b", "strong", "th") or re.fullmatch(r"h[1-6]", n.tag):
         return True
     return None
@@ -312,8 +276,13 @@ def check(html):
 
     # Titoli
     h1 = root.find_all("h1")
-    if not h1:
-        add("AVVISO", None, "1.3.1", "Nessun <h1>: usa titoli veri invece di <td> con font grande")
+    headings = root.find_all("h1", "h2", "h3", "h4", "h5", "h6")
+    if not headings:
+        add("AVVISO", None, "1.3.1", "Nessun titolo h1-h6: usa titoli veri invece di <td> con font grande")
+    elif not h1 and int(headings[0].tag[1]) != FIRST_HEADING_LEVEL:
+        add("AVVISO", headings[0], "1.3.1",
+            f"Il primo titolo è <{headings[0].tag}>: in un'email l'oggetto fa da h1, "
+            f"quindi il corpo parte da h{FIRST_HEADING_LEVEL}")
     for extra in h1[1:]:
         add("AVVISO", extra, "1.3.1", "Più di un <h1>")
     prev = 0
@@ -396,12 +365,11 @@ def check(html):
             continue
         if not norm(n.own_text()):
             continue
-        fg = inherited(n, get_color) or (0, 0, 0)
-        bg = inherited(n, get_bg) or (255, 255, 255)
-        px = inherited(n, get_font_px) or 16
+        fg = inherited(n, get_color) or "#000000"
+        bg = inherited(n, get_bg) or "#ffffff"
+        px = get_font_px(n)
         bold = inherited(n, is_bold) or False
-        large = px >= 24 or (bold and px >= 18.66)
-        minimum = 3 if large else 4.5
+        minimum = min_contrast(px, bold)
         ratio = contrast(fg, bg)
         if ratio < minimum:
             key = (n.line, fg, bg)
@@ -410,7 +378,7 @@ def check(html):
             seen.add(key)
             sample = norm(n.get_text())[:40]
             add("ERRORE", n, "1.4.3",
-                f'Contrasto {ratio:.2f}:1 < {minimum}:1 (testo {to_hex(fg)} su {to_hex(bg)}, '
+                f'Contrasto {ratio:.2f}:1 < {minimum:g}:1 (testo {fg} su {bg}, '
                 f'{round(px)}px{" bold" if bold else ""}) "{sample}"')
 
     # Altezze fisse su elementi con testo
@@ -444,15 +412,23 @@ def check(html):
 
 class App:
     def __init__(self, master):
+        import tkinter as tk
+        from tkinter import font as tkfont, scrolledtext
+
+        bold = tkfont.nametofont("TkDefaultFont").copy()
+        bold.configure(weight="bold")
+        mono = tkfont.nametofont("TkFixedFont")
+        mono_bold = mono.copy()
+        mono_bold.configure(weight="bold")
         self.master = master
         master.title("Controllo accessibilità email – WCAG 2.1 AA")
         master.geometry("1000x750")
         master.minsize(700, 500)
 
         tk.Label(master, text="Incolla qui l'HTML del template:", anchor="w",
-                 font=("Segoe UI", 10, "bold")).pack(fill="x", padx=10, pady=(10, 2))
+                 font=bold).pack(fill="x", padx=10, pady=(10, 2))
         self.input = scrolledtext.ScrolledText(master, height=16, wrap="none",
-                                               font=("Consolas", 10), undo=True)
+                                               font=mono, undo=True)
         self.input.pack(fill="both", expand=True, padx=10)
 
         bar = tk.Frame(master)
@@ -462,18 +438,18 @@ class App:
         self.btn_check.pack(side="left")
         tk.Button(bar, text="Ricomincia", width=14, command=self.restart).pack(side="left", padx=6)
         tk.Button(bar, text="Chiudi", width=14, command=master.destroy).pack(side="right")
-        self.summary = tk.Label(bar, text="", font=("Segoe UI", 10, "bold"))
+        self.summary = tk.Label(bar, text="", font=bold)
         self.summary.pack(side="left", padx=12)
 
         tk.Label(master, text="Risultati:", anchor="w",
-                 font=("Segoe UI", 10, "bold")).pack(fill="x", padx=10)
+                 font=bold).pack(fill="x", padx=10)
         self.output = scrolledtext.ScrolledText(master, height=14, wrap="word",
-                                                font=("Consolas", 10), state="disabled")
+                                                font=mono, state="disabled")
         self.output.pack(fill="both", expand=True, padx=10, pady=(2, 10))
         self.output.tag_config("ERRORE", foreground="#c62828")
         self.output.tag_config("AVVISO", foreground="#b26a00")
         self.output.tag_config("INFO", foreground="#1565c0")
-        self.output.tag_config("OK", foreground="#2e7d32", font=("Consolas", 10, "bold"))
+        self.output.tag_config("OK", foreground="#2e7d32", font=mono_bold)
         self.output.tag_config("NOTE", foreground="#666666")
 
         master.bind("<Control-Return>", lambda e: self.run_check())
@@ -521,6 +497,8 @@ class App:
 
 
 if __name__ == "__main__":
+    import tkinter as tk
+
     root = tk.Tk()
     App(root)
     root.mainloop()

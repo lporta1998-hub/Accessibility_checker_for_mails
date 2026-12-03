@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
+"""
+Inventario dei template email: ogni colore, sfondo, carattere, link e
+immagine usati, per vedere il quadro completo prima di cambiare qualcosa.
 
+Uso: python audit_inventory.py cartella/ [--out audit]
+Scrive i CSV (colors, backgrounds, links, fonts, images, findings...) e
+summary.txt nella cartella --out.
+"""
+
+import argparse
 import csv
 import pathlib
 from collections import Counter
 
 from bs4 import BeautifulSoup
 
+from a11y_common import html_files, read_html, style_dict as parse_style
+
 
 def style_dict(tag):
-    styles = {}
-
-    for part in (tag.get("style") or "").split(";"):
-        if ":" in part:
-            key, value = part.split(":", 1)
-            styles[key.strip().lower()] = value.strip()
-
-    return styles
+    return parse_style(tag.get("style"))
 
 
 def collect_html(
@@ -31,10 +35,7 @@ def collect_html(
     findings,
     images,
 ):
-    html = path.read_text(
-        encoding="utf-8",
-        errors="ignore"
-    )
+    html, _encoding, _newline = read_html(path)
 
     soup = BeautifulSoup(
         html,
@@ -153,20 +154,23 @@ def write_counter_csv(
             ])
 
 
-def main():
+def main(argv=None):
 
-    script_dir = pathlib.Path(
-        __file__
-    ).resolve().parent
+    ap = argparse.ArgumentParser(description="Inventario di colori, caratteri, link e immagini dei template email.")
+    ap.add_argument("folder", type=pathlib.Path, help="cartella con i template (anche sottocartelle)")
+    ap.add_argument("--out", type=pathlib.Path, default=pathlib.Path("audit"),
+                    help="cartella per i CSV (default: audit)")
+    args = ap.parse_args(argv)
+
+    audit = args.out
+    audit.mkdir(parents=True, exist_ok=True)
+    out_root = audit.resolve()
 
     files = [
         f
-        for f in script_dir.rglob("*.htm*")
-        if "audit" not in f.parts
+        for f in html_files(args.folder)
+        if out_root not in f.resolve().parents
     ]
-
-    audit = script_dir / "audit"
-    audit.mkdir(exist_ok=True)
 
     colors = Counter()
     backgrounds = Counter()
@@ -279,7 +283,7 @@ def main():
             f"Findings: {len(findings)}\n"
         )
 
-    print("Audit complete")
+    print(f"Audit complete: {len(files)} templates, CSV in {audit}/")
 
 
 if __name__ == "__main__":

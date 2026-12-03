@@ -1,58 +1,53 @@
+#!/usr/bin/env python3
+"""Elenca le immagini senza alt. WCAG 1.1.1.
+
+Di default non cambia niente: cosa debba descrivere un'immagine lo decide
+una persona, e un alt vuoto messo a tutte nasconderebbe anche i loghi e i
+pulsanti. Con --decorative aggiunge alt="" (immagine decorativa) a tutte
+quelle senza alt: usalo solo se sai che lo sono.
+
+Uso: python assegna_alt.py cartella/ [--decorative] [--out out | --in-place]
+"""
 import re
-from pathlib import Path
 
-ALT = ""
-BASE_DIR = Path(__file__).resolve().parent
-IMG_TAG = re.compile(r"<img\b([^>]*)>", re.IGNORECASE)
+from a11y_common import comment_spans, in_spans, run_fixer
+
+IMG_TAG = re.compile(r"<(img)\b([^>]*)>", re.IGNORECASE)
 HAS_ALT = re.compile(r"(?<![\w:-])alt\s*=", re.IGNORECASE)
+SRC = re.compile(r"""(?<![\w:-])src\s*=\s*["']?([^"'\s>]+)""", re.IGNORECASE)
 
 
-def process(path: Path) -> str:
-    with path.open("r", encoding="utf-8", newline="") as f:
-        content = f.read()
-
-    stats = {"aggiornate": 0, "già presenti": 0}
+def process(content, args):
+    spans = comment_spans(content)
+    missing = []
 
     def replace(match):
-        attrs = match.group(1)
-        if HAS_ALT.search(attrs):
-            stats["già presenti"] += 1
+        if in_spans(match.start(), spans) or HAS_ALT.search(match.group(2)):
             return match.group(0)
-        stats["aggiornate"] += 1
-        return f'<img alt="{ALT}"{attrs}>'
+        src = SRC.search(match.group(2))
+        missing.append(src.group(1) if src else "(senza src)")
+        if not args.decorative:
+            return match.group(0)
+        return f'<{match.group(1)} alt=""{match.group(2)}>'
 
     new_content = IMG_TAG.sub(replace, content)
-
-    total = stats["aggiornate"] + stats["già presenti"]
-    if total == 0:
-        return "nessun <img>"
-
-    if stats["aggiornate"]:
-        with path.open("w", encoding="utf-8", newline="") as f:
-            f.write(new_content)
-        return "aggiornato"
-
-    return "alt già presente"
+    if not missing:
+        return None, "alt già presente"
+    for src in missing:
+        print(f"  senza alt: {src}")
+    if args.decorative:
+        return new_content, f'alt="" aggiunto a {len(missing)} immagini'
+    return None, f"{len(missing)} immagini senza alt da descrivere"
 
 
-def main():
-    files = sorted(
-        p for p in BASE_DIR.iterdir()
-        if p.is_file() and p.suffix.lower() in (".html", ".htm")
+def main(argv=None):
+    return run_fixer(
+        "Elenca le immagini senza alt; con --decorative aggiunge alt=\"\".",
+        process,
+        lambda ap: ap.add_argument("--decorative", action="store_true",
+                                   help='aggiunge alt="" a tutte le immagini senza alt'),
+        argv,
     )
-
-    counts = {}
-    for path in files:
-        try:
-            result = process(path)
-        except UnicodeDecodeError:
-            result = "errore encoding (non UTF-8)"
-        counts[result] = counts.get(result, 0) + 1
-        print(f"{path.name}: {result}")
-
-    print(f"\nFile trovati: {len(files)}")
-    for k, v in counts.items():
-        print(f"  {k}: {v}")
 
 
 if __name__ == "__main__":

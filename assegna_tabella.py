@@ -1,57 +1,72 @@
-import re
-from pathlib import Path
+#!/usr/bin/env python3
+"""Aggiunge role="presentation" alle tabelle di impaginazione. WCAG 1.3.1.
 
-ROLE = "presentation"
-BASE_DIR = Path(__file__).resolve().parent
-TABLE_TAG = re.compile(r"<table\b([^>]*)>", re.IGNORECASE)
+Le tabelle dati (quelle con i propri <th>) restano come sono: per i lettori
+di schermo la loro struttura conta.
+
+Uso: python assegna_tabella.py cartella/ [--out out | --in-place]
+"""
+import re
+from html.parser import HTMLParser
+
+from a11y_common import comment_spans, in_spans, run_fixer
+
+TABLE_TAG = re.compile(r"<(table)\b([^>]*)>", re.IGNORECASE)
 HAS_ROLE = re.compile(r"(?<![\w:-])role\s*=", re.IGNORECASE)
 
 
-def process(path: Path) -> str:
-    with path.open("r", encoding="utf-8", newline="") as f:
-        content = f.read()
+class _DataTables(HTMLParser):
+    """Finds, in source order, which tables own a <th> (nested tables don't count)."""
 
-    stats = {"aggiornate": 0, "già presenti": 0}
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack, self.has_th = [], []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self.stack.append(len(self.has_th))
+            self.has_th.append(False)
+        elif tag == "th" and self.stack:
+            self.has_th[self.stack[-1]] = True
+
+    def handle_endtag(self, tag):
+        if tag == "table" and self.stack:
+            self.stack.pop()
+
+
+def process(content, args):
+    finder = _DataTables()
+    finder.feed(content)
+    finder.close()
+    data_tables = finder.has_th  # one entry per <table> outside comments, in order
+
+    spans = comment_spans(content)
+    stats = {"aggiornate": 0, "già presenti": 0, "tabelle dati": 0}
+    index = -1
 
     def replace(match):
-        attrs = match.group(1)
-        if HAS_ROLE.search(attrs):
+        nonlocal index
+        if in_spans(match.start(), spans):
+            return match.group(0)
+        index += 1
+        if index < len(data_tables) and data_tables[index]:
+            stats["tabelle dati"] += 1
+            return match.group(0)
+        if HAS_ROLE.search(match.group(2)):
             stats["già presenti"] += 1
             return match.group(0)
         stats["aggiornate"] += 1
-        return f'<table role="{ROLE}"{attrs}>'
+        return f'<{match.group(1)} role="presentation"{match.group(2)}>'
 
     new_content = TABLE_TAG.sub(replace, content)
+    if not sum(stats.values()):
+        return None, "nessun <table>"
+    summary = ", ".join(f"{k} {v}" for k, v in stats.items() if v)
+    return (new_content if stats["aggiornate"] else None), summary
 
-    total = stats["aggiornate"] + stats["già presenti"]
-    if total == 0:
-        return "nessun <table>"
 
-    if stats["aggiornate"]:
-        with path.open("w", encoding="utf-8", newline="") as f:
-            f.write(new_content)
-        return "aggiornato"
-
-    return "role già presente"
-
-def main():
-    files = sorted(
-        p for p in BASE_DIR.iterdir()
-        if p.is_file() and p.suffix.lower() in (".html", ".htm")
-    )
-
-    counts = {}
-    for path in files:
-        try:
-            result = process(path)
-        except UnicodeDecodeError:
-            result = "errore encoding (non UTF-8)"
-        counts[result] = counts.get(result, 0) + 1
-        print(f"{path.name}: {result}")
-
-    print(f"\nFile trovati: {len(files)}")
-    for k, v in counts.items():
-        print(f"  {k}: {v}")
+def main(argv=None):
+    return run_fixer("Aggiunge role=\"presentation\" alle tabelle di impaginazione.", process, argv=argv)
 
 
 if __name__ == "__main__":

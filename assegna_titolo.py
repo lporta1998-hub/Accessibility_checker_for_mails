@@ -1,56 +1,52 @@
+#!/usr/bin/env python3
+"""Aggiunge un <title> dove manca o è vuoto. WCAG 2.4.2.
+
+Il titolo va subito dopo <head>, mai dentro i blocchi <!--[if mso]> che
+legge solo Outlook.
+
+Uso: python assegna_titolo.py cartella/ --title "Oggetto dell'email" [--out out | --in-place]
+"""
+import html
 import re
-from pathlib import Path
 
-TITLE = "<title>TITOLO</title>"
-BASE_DIR = Path(__file__).resolve().parent
-STYLE_TAG = re.compile(r"<style\b", re.IGNORECASE)
-HAS_TITLE = re.compile(r"<title\b", re.IGNORECASE)
-EMPTY_TITLE = re.compile(r"<title\b[^>]*>\s*</title\s*>", re.IGNORECASE)
+from a11y_common import comment_spans, in_spans, run_fixer
 
-
-def process(path: Path) -> str:
-    with path.open("r", encoding="utf-8", newline="") as f:
-        content = f.read()
-
-    empty = EMPTY_TITLE.search(content)
-    if empty:
-        content = content[:empty.start()] + TITLE + content[empty.end():]
-        with path.open("w", encoding="utf-8", newline="") as f:
-            f.write(content)
-        return "title vuoto aggiornato"
-
-    if HAS_TITLE.search(content):
-        return "title già presente"
-
-    match = STYLE_TAG.search(content)
-    if not match:
-        return "nessun <style>"
-
-    content = content[:match.start()] + TITLE + content[match.start():]
-
-    with path.open("w", encoding="utf-8", newline="") as f:
-        f.write(content)
-    return "aggiornato"
+HEAD_TAG = re.compile(r"<head\b[^>]*>", re.IGNORECASE)
+HTML_TAG = re.compile(r"<html\b[^>]*>", re.IGNORECASE)
+TITLE_TAG = re.compile(r"<title\b[^>]*>(.*?)</title\s*>", re.IGNORECASE | re.S)
 
 
-def main():
-    files = sorted(
-        p for p in BASE_DIR.iterdir()
-        if p.is_file() and p.suffix.lower() in (".html", ".htm")
+def first_outside(pattern, content, spans):
+    return next((m for m in pattern.finditer(content) if not in_spans(m.start(), spans)), None)
+
+
+def process(content, args):
+    spans = comment_spans(content)
+    title = f"<title>{html.escape(args.title, quote=False)}</title>"
+
+    existing = first_outside(TITLE_TAG, content, spans)
+    if existing:
+        if existing.group(1).strip():
+            return None, "title già presente"
+        return content[:existing.start()] + title + content[existing.end():], "title vuoto aggiornato"
+
+    head = first_outside(HEAD_TAG, content, spans)
+    if head:
+        return content[:head.end()] + title + content[head.end():], "aggiornato"
+    root = first_outside(HTML_TAG, content, spans)
+    if root:
+        return content[:root.end()] + f"<head>{title}</head>" + content[root.end():], "aggiornato (creato <head>)"
+    return None, "nessun <head> né <html>"
+
+
+def main(argv=None):
+    return run_fixer(
+        "Aggiunge un <title> dove manca o è vuoto.",
+        process,
+        lambda ap: ap.add_argument("--title", default="TITOLO",
+                                   help="testo del titolo, di solito l'oggetto dell'email"),
+        argv,
     )
-
-    counts = {}
-    for path in files:
-        try:
-            result = process(path)
-        except UnicodeDecodeError:
-            result = "errore encoding (non UTF-8)"
-        counts[result] = counts.get(result, 0) + 1
-        print(f"{path.name}: {result}")
-
-    print(f"\nFile trovati: {len(files)}")
-    for k, v in counts.items():
-        print(f"  {k}: {v}")
 
 
 if __name__ == "__main__":

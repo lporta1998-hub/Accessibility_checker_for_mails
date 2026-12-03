@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-a11y_email.py - Accessibilita' per HTML email.
+accessibility_checker.py - Accessibilita' per HTML email.
 
 Cosa fa:
   1. Titoli: sposta la gerarchia perche' il primo livello sia H2 (H1 = oggetto email).
@@ -9,12 +9,13 @@ Cosa fa:
   3. Base: lang, title, alt sulle immagini, role="presentation" sulle tabelle di layout.
   4. Report: contrasto tema chiaro/scuro e punti da rivedere a mano.
 
-Gli originali NON vengono toccati: l'output va in una cartella separata.
+Gli originali NON vengono toccati: l'output va in una cartella separata,
+con la stessa codifica e gli stessi fine riga dell'originale.
 
 Uso:
-  python a11y_email.py email.html                 -> out/email.html
-  python a11y_email.py cartella/ --out fixed
-  python a11y_email.py email.html --dry-run       (solo report)
+  python accessibility_checker.py email.html            -> out/email.html
+  python accessibility_checker.py cartella/ --out fixed
+  python accessibility_checker.py email.html --dry-run  (solo report)
 
 Opzioni:
   --lang it                  lingua da impostare su <html>
@@ -23,7 +24,7 @@ Opzioni:
   --dark-text "#E6E6E6"      testo scuro di base
   --palette palette.json     mappa forzata colore chiaro -> scuro, es. {"#0055cc": "#8ab4f8"}
 
-Requisiti: pip install beautifulsoup4
+Requisiti: pip install -r requirements.txt
 """
 import argparse
 import colorsys
@@ -33,45 +34,31 @@ import re
 import sys
 
 from bs4 import BeautifulSoup, Comment, NavigableString
+from bs4.dammit import EntitySubstitution
+from bs4.formatter import HTMLFormatter
+
+from a11y_common import (
+    BASE_FONT_PX,
+    FIRST_HEADING_LEVEL,
+    GENERIC_LINK_TEXT,
+    contrast,
+    font_px as css_font_px,
+    is_bold_weight,
+    is_large_text as wcag_large,
+    luminance,
+    min_contrast,
+    parse_color,
+    html_files,
+    read_html,
+    style_dict as parse_style,
+    write_html,
+)
+
+# Scrive l'HTML com'era: niente entita' per le lettere accentate, niente "<meta/>".
+KEEP_AS_IS = HTMLFormatter(entity_substitution=EntitySubstitution.substitute_xml,
+                           void_element_close_prefix=None)
 
 # ----------------------------------------------------------------- colori
-
-NAMED = {
-    "white": "#ffffff", "black": "#000000", "red": "#ff0000", "green": "#008000",
-    "blue": "#0000ff", "gray": "#808080", "grey": "#808080", "silver": "#c0c0c0",
-    "navy": "#000080", "yellow": "#ffff00", "orange": "#ffa500",
-}
-COLOR_RE = re.compile(r"#[0-9a-f]{6}\b|#[0-9a-f]{3}\b|rgba?\([^)]*\)|\b(?:white|black)\b", re.I)
-
-
-def parse_color(value):
-    if not value:
-        return None
-    v = value.lower().replace("!important", "").strip()
-    if v in NAMED:
-        return NAMED[v]
-    if re.fullmatch(r"#[0-9a-f]{3}", v):
-        return "#" + "".join(c * 2 for c in v[1:])
-    if re.fullmatch(r"#[0-9a-f]{6}", v):
-        return v
-    m = re.fullmatch(r"rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)", v)
-    if m:
-        if m.group(4) is not None and float(m.group(4)) == 0:
-            return None  # trasparente
-        return "#%02x%02x%02x" % tuple(min(255, int(x)) for x in m.groups()[:3])
-    return None
-
-
-def luminance(hex_color):
-    rgb = [int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
-    lin = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
-    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
-
-
-def contrast(fg, bg):
-    l1, l2 = sorted([luminance(fg), luminance(bg)], reverse=True)
-    return (l1 + 0.05) / (l2 + 0.05)
-
 
 def to_hls(hex_color):
     return colorsys.rgb_to_hls(*[int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)])
@@ -115,12 +102,7 @@ def dark_fg(light, bg, ratio, cfg):
 # ----------------------------------------------------------------- helper DOM
 
 def style_dict(tag):
-    d = {}
-    for part in (tag.get("style") or "").split(";"):
-        if ":" in part:
-            k, v = part.split(":", 1)
-            d[k.strip().lower()] = v.strip()
-    return d
+    return parse_style(tag.get("style"))
 
 
 def own_fg(tag):
@@ -132,11 +114,9 @@ def own_fg(tag):
 
 def own_bg(tag):
     st = style_dict(tag)
-    c = parse_color(st.get("background-color"))
-    if not c and "background" in st:
-        m = COLOR_RE.search(st["background"])
-        c = parse_color(m.group(0)) if m else None
-    return c or parse_color(tag.get("bgcolor"))
+    return (parse_color(st.get("background-color"))
+            or parse_color(st.get("background"))
+            or parse_color(tag.get("bgcolor")))
 
 
 def effective(tag, getter, default):
@@ -148,28 +128,37 @@ def effective(tag, getter, default):
 
 
 def font_px(tag):
-    fs = style_dict(tag).get("font-size")
-    m = re.match(r"([\d.]+)\s*(px|pt)", fs or "")
-    if not m:
-        return None
-    return float(m.group(1)) * (4 / 3 if m.group(2) == "pt" else 1)
+    """Dimensione effettiva in px: %, em e rem sono relativi al genitore."""
+    chain = [t for t in [tag, *tag.parents] if t.name and t.name != "[document]"]
+    px = BASE_FONT_PX
+    for t in reversed(chain):
+        own = css_font_px(style_dict(t).get("font-size"), px)
+        if own is not None:
+            px = own
+    return px
+
+
+def own_font_px(tag):
+    """La dimensione scritta sul tag stesso, se c'e'."""
+    v = style_dict(tag).get("font-size")
+    return font_px(tag) if v and css_font_px(v) is not None else None
 
 
 def is_bold(tag):
-    w = style_dict(tag).get("font-weight", "")
-    return w in ("bold", "bolder", "600", "700", "800", "900") or tag.name in ("b", "strong", "th")
+    for t in [tag, *tag.parents]:
+        if not t.name:
+            continue
+        w = is_bold_weight(style_dict(t).get("font-weight"))
+        if w is not None:
+            return w
+        if t.name in ("b", "strong", "th") or re.fullmatch(r"h[1-6]", t.name):
+            return True
+    return False
 
 
 def is_large_text(tag):
     """WCAG: testo grande = >=24px, oppure >=18.66px in grassetto."""
-    bold = any(is_bold(t) for t in [tag, *tag.parents] if t.name)
-    for t in [tag, *tag.parents]:
-        px = font_px(t)
-        if px is not None:
-            return px >= 24 or (bold and px >= 18.66)
-        if t.name in ("h1", "h2", "h3"):
-            return True
-    return False
+    return wcag_large(font_px(tag), is_bold(tag))
 
 
 def direct_text(tag):
@@ -217,7 +206,7 @@ def fix_base(soup, cfg, rep):
     if n:
         rep.append(f"[fix] role=\"presentation\" su {n} tabelle di layout")
 
-    generic = {"clicca qui", "qui", "leggi di più", "scopri di più", "click here", "here", "read more", "link"}
+    generic = GENERIC_LINK_TEXT
     for a in soup.find_all("a"):
         txt = a.get_text(" ", strip=True).lower()
         imgs_alt = [i.get("alt", "") for i in a.find_all("img")]
@@ -227,7 +216,7 @@ def fix_base(soup, cfg, rep):
             rep.append(f"[rivedi] testo link generico \"{txt}\": {a.get('href', '')[:60]}")
 
 
-def shift_headings(soup, rep, target=2):
+def shift_headings(soup, rep, target=FIRST_HEADING_LEVEL):
     hs = soup.find_all(re.compile(r"^h[1-6]$"))
     if not hs:
         rep.append("[info] nessun titolo h1-h6 trovato")
@@ -259,7 +248,7 @@ def shift_headings(soup, rep, target=2):
     # testo che sembra un titolo ma non e' marcato come tale
     in_heading = lambda t: any(p.name and re.fullmatch(r"h[1-6]", p.name) for p in [t, *t.parents])
     for t in soup.body.find_all(True) if soup.body else []:
-        px = font_px(t)
+        px = own_font_px(t)
         if px and px >= 20 and direct_text(t) and not in_heading(t):
             rep.append(f"[rivedi] possibile titolo non marcato ({px:.0f}px): {label(t)}")
 
@@ -290,7 +279,7 @@ def apply_dark_mode(soup, cfg, rep):
             continue
         light_fg = effective(tag, own_fg, "#000000")
         light_bg = effective(tag, own_bg, "#ffffff")
-        ratio = 3.0 if is_large_text(tag) else 4.5
+        ratio = min_contrast(font_px(tag), is_bold(tag))
         d_bg = dark_bg(light_bg, cfg)
         d_fg = dark_fg(light_fg, d_bg, ratio, cfg)
 
@@ -347,23 +336,19 @@ def apply_dark_mode(soup, cfg, rep):
 
 # ----------------------------------------------------------------- main
 
-def read_text(path):
-    try:
-        return path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        return path.read_text(encoding="latin-1")
-
-
 def process(path, cfg):
     rep = []
-    soup = BeautifulSoup(read_text(path), "html.parser")
+    text, enc, newline = read_html(path)
+    if enc != "utf-8":
+        rep.append(f"[info] file letto come {enc}: l'output resta in {enc}")
+    soup = BeautifulSoup(text, "html.parser")
     fix_base(soup, cfg, rep)
     shift_headings(soup, rep)
     apply_dark_mode(soup, cfg, rep)
-    return soup, rep
+    return soup, rep, enc, newline
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description="Accessibilita' per HTML email")
     ap.add_argument("input", type=pathlib.Path, help="file .html o cartella")
     ap.add_argument("--out", type=pathlib.Path, default=pathlib.Path("out"))
@@ -373,7 +358,7 @@ def main():
     ap.add_argument("--dark-bg", default="#121212")
     ap.add_argument("--dark-text", default="#e6e6e6")
     ap.add_argument("--palette", type=pathlib.Path)
-    cfg = ap.parse_args()
+    cfg = ap.parse_args(argv)
 
     cfg.dark_bg, cfg.dark_text = parse_color(cfg.dark_bg), parse_color(cfg.dark_text)
     pal_file, cfg.palette = cfg.palette, {}
@@ -381,10 +366,8 @@ def main():
         raw = json.loads(pal_file.read_text(encoding="utf-8"))
         cfg.palette = {parse_color(k): parse_color(v) for k, v in raw.items()}
 
-    if cfg.input.is_dir():
-        base, files = cfg.input, sorted(cfg.input.rglob("*.htm*"))
-    else:
-        base, files = cfg.input.parent, [cfg.input]
+    base = cfg.input if cfg.input.is_dir() else cfg.input.parent
+    files = html_files(cfg.input)
     if not files:
         sys.exit("Nessun file .html trovato")
 
@@ -393,17 +376,19 @@ def main():
     for f in files:
         if out_root in f.resolve().parents:
             continue  # non riprocessare l'output
-        soup, rep = process(f, cfg)
+        soup, rep, enc, newline = process(f, cfg)
         full_report += [f"=== {f}", *rep, ""]
         if not cfg.dry_run:
             dest = cfg.out / f.relative_to(base)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(soup.decode(formatter="html"), encoding="utf-8")
+            html = soup.decode(formatter=KEEP_AS_IS).replace("\r\n", "\n")
+            # Beautiful Soup adds its own newline after the doctype: drop it
+            html = re.sub(r"^(\s*<!DOCTYPE[^>]*>)\n", r"\1", html, count=1, flags=re.I)
+            write_html(dest, html.replace("\n", newline), enc)
 
     text = "\n".join(full_report)
     print(text)
     if not cfg.dry_run:
-        (cfg.out / "report.txt").write_text(text, encoding="utf-8")
+        write_html(cfg.out / "report.txt", text)
         print(f"Output in {cfg.out}/ (report: {cfg.out}/report.txt)")
 
 
