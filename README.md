@@ -128,3 +128,7 @@ nested and corrupt ZIPs, Outlook comments, data tables and line endings.
 
 The scanner's CSV is in English. The other tools print their messages in
 Italian.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
