@@ -9,8 +9,9 @@ import logging
 
 cssutils.log.setLevel(logging.CRITICAL)
 
+# Set from the command line in __main__: the folder to scan and the report's path.
 ROOT_FOLDER = "."
-OUTPUT_CSV = Path(ROOT_FOLDER) / "Accessibility_Report.csv"
+OUTPUT_CSV = Path("Accessibility_Report.csv")
 issues = []
 files_scanned = 0
 zip_scanned = 0
@@ -571,6 +572,21 @@ def export_csv():
         writer.writerows(issues)
 
 if __name__ == '__main__':
+
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description='Scan a folder (and nested ZIP files) for HTML email templates and write a WCAG CSV report.'
+    )
+    parser.add_argument('folder', help='folder to scan')
+    parser.add_argument(
+        '--out',
+        help='CSV report path (default: Accessibility_Report.csv inside the folder)'
+    )
+    args = parser.parse_args()
+
+    ROOT_FOLDER = args.folder
+    OUTPUT_CSV = Path(args.out) if args.out else Path(ROOT_FOLDER) / 'Accessibility_Report.csv'
 
     scan(ROOT_FOLDER)
 
