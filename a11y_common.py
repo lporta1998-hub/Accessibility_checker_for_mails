@@ -338,26 +338,230 @@ def is_generic_link_text(text):
     return bool(t) and (t in GENERIC_LINK_TEXT or _EDGE_PUNCT.sub("", t) in GENERIC_LINK_TEXT)
 
 
-def link_context(a, limit=220):
-    """The sentence around a link, so a reviewer can judge whether its purpose is clear."""
+def _block(a):
     block = getattr(a, "parent", None)
     while block is not None and _tag(block) not in _BLOCK_TAGS:
         block = getattr(block, "parent", None)
+    return block
+
+
+def _around(a):
+    """(text before, link text, text after) inside the link's block, as printed."""
+    block = _block(a)
     if block is None:
-        return ""
+        return "", "", ""
     out = []
     for c in getattr(block, "children", None) or []:
         _text(c, out, False, mark=a)
     text = re.sub(r"\s+", " ", _INVISIBLE.sub("", "".join(out)))
     start, end = text.find("\x00"), text.find("\x01")
     if start < 0 or end < 0:
+        return "", "", ""
+    return text[:start], text[start + 1:end], text[end + 1:]
+
+
+def link_context(a, limit=220):
+    """The sentence around a link, so a reviewer can judge whether its purpose is clear."""
+    before, link, after = _around(a)
+    if not (before or link or after):
         return ""
-    before = re.split(r"(?<=[.!?])\s", text[:start])[-1]
-    after = re.split(r"(?<=[.!?])(?=\s|$)", text[end + 1:])[0]
-    sentence = norm_text(before + text[start + 1:end] + after)
+    before = re.split(r"(?<=[.!?])\s", before)[-1]
+    after = re.split(r"(?<=[.!?])(?=\s|$)", after)[0]
+    sentence = norm_text(before + link + after)
     if len(sentence) > limit:
         sentence = "…" + sentence[-limit:]
     return sentence
+
+
+# ---- suggested name for a link with generic text (report only, never written)
+#
+# Looked for, nearest first, only inside the link's own block or card:
+#   the sentence the link sits in, when the link is part of running text;
+#   a heading (h1-h6) in the same card / article cell;
+#   the card's title (bold or large text that opens the card);
+#   the sentence, for a link that stands alone.
+# No reliable context: a neutral recommendation instead.
+
+SUGGESTION_SOURCES = {
+    "heading": ("dal titolo vicino", "from the nearby heading"),
+    "card": ("dal titolo della card", "from the card title"),
+    "sentence": ("dalla frase", "from the sentence"),
+}
+FALLBACK_IT = "Il nome accessibile dovrebbe descrivere la destinazione o lo scopo del link"
+FALLBACK_EN = "Replace generic link text with a description of the destination page."
+
+_CARD_TAGS = {"td", "th", "li", "div", "article", "section", "table"}
+_HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+_SUGGESTION_MAX = 80
+_LEAD_FILLER = re.compile(
+    r"^(?:per\s+(?:avere|ricevere|ottenere|conoscere|leggere|vedere|consultare|scoprire|trovare)"
+    r"(?:\s+(?:tutt[ei]))?|per\s+(?:maggiori|ulteriori|più|piu)\s+(?:informazioni|info|dettagli)"
+    r"(?:\s+(?:su|sul|sulla|sullo|sui|sugli|sulle|riguardo\s+a|in\s+merito\s+a))?"
+    r"|per\s+saperne\s+di\s+(?:più|piu)(?:\s+(?:su|sul|sulla|sui|sugli|sulle))?"
+    r"|ti\s+(?:invitiamo|ricordiamo)\s+(?:a|di)|se\s+(?:vuoi|desideri)|puoi|potrai|ti\s+basta"
+    r"|consulta(?:re)?|visita(?:re)?|vai\s+(?:a|al|alla|alle|ai|agli|su|sul|sulla)|vai"
+    r"|scopri(?:re)?|leggi|clicca(?:\s+su)?|trovi|trova|guarda|accedi\s+(?:a|al|alla)"
+    r"|e|oppure|ed|o|qui|qua|to\s+(?:read|see|learn|find)(?:\s+more)?(?:\s+about)?"
+    r"|for\s+more\s+(?:information|info|details)(?:\s+(?:on|about))?|please|visit|read|see|check"
+    r"|tutt[ei]|il|lo|la|i|gli|le|l['’]|un|uno|una|un['’]|the|an|a)(?:\s+|(?<=['’]))",
+    re.I)
+_TRAIL_FILLER = re.compile(
+    r"(?:\s+|^)(?:il|lo|la|i|gli|le|l['’]|un|uno|una|un['’]|su|sul|sulla|sui|sugli|sulle|a|al|alla"
+    r"|ai|alle|in|nella|nel|di|del|della|dei|per|qui|qua|questo|questa|link|visita|consulta|clicca"
+    r"|vai|leggi|scopri|e|o|ed|oppure|nostro|nostra|nostri|nostre|the|an|on|at|to|our|and|or"
+    r"|here|this)$", re.I)
+
+
+def _children(n):
+    return list(getattr(n, "children", None) or [])
+
+
+def _descendants(n):
+    """Elements under n in document order."""
+    for c in _children(n):
+        if _tag(c) not in (None, "#text"):
+            yield c
+            yield from _descendants(c)
+
+
+def _inside(n, ancestor):
+    while n is not None:
+        if n is ancestor:
+            return True
+        n = getattr(n, "parent", None)
+    return False
+
+
+def _tidy(phrase):
+    """A noun phrase that reads as a link name, or "" when nothing usable is left."""
+    p = norm_text(phrase).strip(" \t,;:.!?…-–—()[]\"'«»“”")
+    for _ in range(12):
+        new = _LEAD_FILLER.sub("", p, count=1).strip()
+        new = _TRAIL_FILLER.sub("", new).strip(" ,;:.!?…-–—")
+        if new == p:
+            break
+        p = new
+    if len(p) > _SUGGESTION_MAX:
+        p = p[:_SUGGESTION_MAX].rsplit(" ", 1)[0].rstrip(" ,;:")
+    if len(p) < 4 or not re.search(r"\w{4}", p) or is_generic_link_text(p):
+        return ""
+    return p[0].upper() + p[1:]
+
+
+def _from_sentence(a):
+    before, _, after = _around(a)
+    before = re.split(r"(?<=[.!?])\s", before)[-1]
+    after = re.split(r"(?<=[.!?])(?=\s|$)", after)[0]
+    clauses_before = [c for c in re.split(r"[,;:()–—]|\s-\s", before)]
+    clauses_after = [c for c in re.split(r"[,;:()–—]|\s-\s", after)]
+    # nearest to the link first: the clause just before it, then just after, then further back
+    for clause in [clauses_before[-1], clauses_after[0], *reversed(clauses_before[:-1])]:
+        found = _tidy(clause)
+        if found:
+            return found
+    return ""
+
+
+def _is_inline(a):
+    before, _, after = _around(a)
+    return bool(re.search(r"\w", before + after))
+
+
+def _emphasised(n, container):
+    """True when n (or a parent up to the container) is bold or large: a title."""
+    while n is not None and n is not container:
+        tag = _tag(n)
+        if tag in ("b", "strong") or tag in _HEADINGS:
+            return True
+        st = style_dict(_attr(n, "style"))
+        if is_bold_weight(st.get("font-weight")):
+            return True
+        px = font_px(st.get("font-size"))
+        if px is not None and px >= 18:
+            return True
+        if tag == "font" and (_attr(n, "size") or "").strip() in ("4", "5", "6", "7", "+1", "+2", "+3"):
+            return True
+        n = getattr(n, "parent", None)
+    return False
+
+
+def _cards(a, levels=2):
+    """The link's own card: nearest td/div/li… holding more than the link, climbing at most twice."""
+    n, climbs = getattr(a, "parent", None), 0
+    while n is not None and climbs <= levels:
+        # a table is a card only when nested in a cell: the outer layout table is the email itself
+        if _tag(n) in _CARD_TAGS and (_tag(n) != "table" or _in_cell(n)):
+            yield n
+            if norm_text(text_of(n, as_name=False)) != norm_text(text_of(a, as_name=False)):
+                return
+            climbs += 1
+        n = getattr(n, "parent", None)
+
+
+def _in_cell(n):
+    n = getattr(n, "parent", None)
+    while n is not None:
+        if _tag(n) in ("td", "th"):
+            return True
+        n = getattr(n, "parent", None)
+    return False
+
+
+def _from_card(a):
+    """(text, "heading" | "card") from the link's own card, or None."""
+    for card in _cards(a):
+        elements = list(_descendants(card))
+        headings = [e for e in elements if _tag(e) in _HEADINGS]
+        links = [e for e in elements if is_link(e)]
+        if len(headings) > 1 or len(links) > 3 or len(text_of(card, as_name=False)) > 500:
+            return None  # a whole section of the email, not a card
+        position = {id(e): i for i, e in enumerate(elements)}  # by identity: equal tags compare equal
+        for h in headings:
+            if not _inside(a, h) and position[id(h)] < position[id(a)]:
+                title = _tidy_title(text_of(h, as_name=False))
+                if title:
+                    return title, "heading"
+        # card title: the first text in the card, if it is bold or large
+        for e in elements:
+            if e is a or _inside(e, a):
+                break
+            own = "".join(_string(c) for c in _children(e) if _tag(c) == "#text")
+            if norm_text(own):
+                if _emphasised(e, card):
+                    holder = e
+                    while (getattr(holder, "parent", None) is not card
+                           and _emphasised(holder.parent, card)
+                           and _tag(holder.parent) not in _CARD_TAGS):
+                        holder = holder.parent
+                    title = _tidy_title(text_of(holder, as_name=False))
+                    if title:
+                        return title, "card"
+                break
+    return None
+
+
+def _tidy_title(text):
+    t = norm_text(text).strip(" ,;:.!?…-–—")
+    if not t or len(t) > 100 or len(t) < 4 or is_generic_link_text(t):
+        return ""
+    if len(t) > _SUGGESTION_MAX:
+        t = t[:_SUGGESTION_MAX].rsplit(" ", 1)[0].rstrip(" ,;:")
+    return t
+
+
+def suggest_link_name(a):
+    """(suggested name, source) for a link with generic text; ("", "") if no reliable context.
+
+    The suggestion goes in reports only: choosing the words is up to a person.
+    """
+    steps = [lambda: _from_card(a), lambda: (_from_sentence(a), "sentence")]
+    if _is_inline(a):
+        steps.reverse()  # inside running text the sentence is the nearest context
+    for step in steps:
+        found = step()
+        if found and found[0]:
+            return found
+    return "", ""
 
 
 class LinkFinding:
@@ -367,11 +571,12 @@ class LinkFinding:
     title the scanner writes to its CSV.
     """
 
-    __slots__ = ("severity", "wcag", "code", "message", "issue", "detail")
+    __slots__ = ("severity", "wcag", "code", "message", "issue", "detail", "suggestion", "source")
 
     def __init__(self, severity, wcag, code, message, issue, detail=""):
         self.severity, self.wcag, self.code = severity, wcag, code
         self.message, self.issue, self.detail = message, issue, detail
+        self.suggestion, self.source = "", ""  # generic text only: report, never applied
 
     def __repr__(self):
         return f"LinkFinding({self.severity}, {self.code}, {self.message!r})"
@@ -421,15 +626,25 @@ def link_findings(a):
 
     if is_generic_link_text(ln.name):
         context = link_context(a)
-        where = f' Contesto: "{context}"' if context and not _same(context, ln.name) else ""
+        where = (f' Contesto: "{context.rstrip(".!?")}".'
+                 if context and not _same(context, ln.name) else "")
+        suggestion, source = suggest_link_name(a)
+        if suggestion:
+            src_it, src_en = SUGGESTION_SOURCES[source]
+            advice = (f' Nome suggerito ({src_it}, da verificare): "{suggestion}". Meglio usarlo come '
+                      "testo del link; se il testo non può cambiare, un aria-label che contenga "
+                      f'anche il testo visibile "{ln.visible or ln.name}"')
+            advice_en = f'suggested name ({src_en}): "{suggestion}"'
+        else:
+            advice = f" {FALLBACK_IT}"
+            advice_en = FALLBACK_EN
         found.append(LinkFinding(
             "warning", "2.4.4", "generic-text",
             f'Testo link generico "{ln.name}": il link ha un nome accessibile, verifica che lo scopo '
-            f"sia chiaro dal contesto (WCAG 2.4.4).{where} — Meglio un testo del link descrittivo "
-            '(es. "informazioni sulle voci presenti in fattura"); in alternativa un aria-label '
-            "descrittivo che contenga il testo visibile",
+            f"sia chiaro dal contesto (WCAG 2.4.4).{where}{advice}",
             "Generic link text (purpose may be clear from context)",
-            f'"{ln.name}"' + (f' in: "{context}"' if where else "")))
+            f'"{ln.name}" | {advice_en}' + (f' | context: "{context}"' if where else "")))
+        found[-1].suggestion, found[-1].source = suggestion, source
     return found
 
 

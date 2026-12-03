@@ -55,7 +55,7 @@ Location,Severity,Issue,Evidence
 examples/newsletter.html,WARNING,Missing lang attribute,<html>
 examples/newsletter.html,WARNING,Missing or empty title tag,
 examples/newsletter.html,ERROR,Image missing alt,"<img src=""logo.png"" width=""120""/>"
-examples/newsletter.html,WARNING,Generic link text (purpose may be clear from context),"""Click here"" | <a href=""https://example.com/offers"" style=""color:#0055cc"">Click here</a>"
+examples/newsletter.html,WARNING,Generic link text (purpose may be clear from context),"""Click here"" | suggested name (from the nearby heading): ""Spring offers"" | <a href=""https://example.com/offers"" style=""color:#0055cc"">Click here</a>"
 examples/newsletter.html,WARNING,"Low contrast (2.85:1, needs 4.5:1)","#999999 on #ffffff, 14px: ""Ten per cent off every order this week."""
 examples/newsletter.html,INFO,No explicit Dark Mode support found,
 ```
@@ -121,8 +121,10 @@ visita la <a href="…">pagina dedicata</a>
   vague link texts (`GENERIC_LINK_TEXT`, with "clicca qui", "scopri di più",
   "click here", "more"…), so the tools show a warning **with the sentence**,
   for a person to judge.
-- The best fix is a descriptive link text, with no `aria-label`:
-  `visita le <a>informazioni sulle voci presenti in fattura</a>`.
+- The warning suggests a name from that sentence, "Informazioni sulle voci
+  presenti in fattura" (see below). The best fix is a descriptive link text,
+  with no `aria-label`: `visita le <a>informazioni sulle voci presenti in
+  fattura</a>`.
 - If the text can't change, a descriptive `aria-label` is an acceptable
   fallback, as long as it contains the visible text (WCAG 2.5.3 Label in
   Name): `aria-label="Pagina dedicata alle voci presenti in fattura"`. An
@@ -133,9 +135,40 @@ visita la <a href="…">pagina dedicata</a>
   redundant, and `accessibility_checker.py` removes it (the name read out
   stays the same).
 
-No tool writes an `aria-label` or rewrites link text on its own: choosing
-words that describe a destination needs a person. `examples/links.html`
-shows each case.
+### Suggested names for generic links
+
+When a link's text is generic, the warning carries a suggested name taken
+from the link's own context, and says where it came from. When the link text
+(or a descriptive `aria-label` that contains it) already says where the link
+goes, there is no warning and no suggestion.
+
+The context is looked for in this order, and only in the link's own block or
+card (the cell, `div` or list item that holds it), never in a heading further
+up the email:
+
+1. a heading (`h1`–`h6`) in the same card or article cell;
+2. the card's title: bold or large text that opens the card, even when it
+   isn't a heading;
+3. the sentence around the link, with the leading verbs and filler removed
+   ("consulta", "visita la", "per avere tutte le"…), a capital first letter and
+   at most 80 characters.
+
+For a link inside running text the sentence is the nearest context, so it
+is tried first. If nothing reliable is found the warning gives a neutral
+recommendation instead ("Il nome accessibile dovrebbe descrivere la
+destinazione o lo scopo del link"; in the CSV: "Replace generic link text with
+a description of the destination page.").
+
+| Link text | Context | Suggested name | Source |
+|---|---|---|---|
+| Clicca qui | "Consulta il regolamento dell'iniziativa: clicca qui" | Regolamento dell'iniziativa | sentence |
+| Scopri di più | a card titled **Offerta Fibra Business** | Offerta Fibra Business | card title |
+| Leggi tutto | an article headed "Nuova apertura sede di Milano" | Nuova apertura sede di Milano | heading |
+| Pagina dedicata | "Per avere tutte le informazioni sulle voci presenti in fattura, visita la pagina dedicata" | Informazioni sulle voci presenti in fattura | sentence |
+
+**Suggestions are for the report only.** No tool writes an `aria-label` or
+rewrites link text, with a suggestion or otherwise: choosing the words that
+describe a destination needs a person. `examples/links.html` shows each case.
 
 ## How it works
 
