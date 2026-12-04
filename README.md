@@ -16,12 +16,18 @@ whether a link makes sense) in a report.
 | Script | What it does | Changes files? |
 |---|---|---|
 | `wcag_zip_scanner.py` | Scans a folder: loose HTML files and ZIP archives, ZIPs inside ZIPs too. Writes one CSV report. | No |
-| `accessibility_checker.py` | Fixes headings, `lang`, `title`, layout tables, and writes a dark mode with checked contrast (Outlook included). | Writes copies to `out/` |
+| `accessibility_checker.py` | Fixes headings, `lang`, `title`, layout tables, and writes a dark mode with checked contrast (Outlook included). Images without alt text are listed for review, not changed. | Writes copies to `out/` |
 | `check_email_a11y.py` | A small window: paste one template, press *Controlla*, get each problem with its line and WCAG rule. Standard library only. | No |
 | `audit_inventory.py` | Lists every colour, background, font size, link and image across the templates. | No |
 | `assegna_lang.py`, `assegna_titolo.py`, `assegna_tabella.py`, `assegna_alt.py` | One fix each, for quick runs on a folder. | Writes copies to `out/`, or edits in place with `--in-place` (a `.bak` is kept) |
 
 The originals are never overwritten unless you ask for `--in-place`.
+
+No tool fills in missing alt text on its own: an empty `alt=""` hides an
+image from screen readers, which is right only for decorative images. Both
+`accessibility_checker.py` and `assegna_alt.py` list those images instead;
+`--decorative-alt` / `--decorative` add `alt=""` when you know they are
+decorative.
 
 ## Install
 

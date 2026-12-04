@@ -6,7 +6,9 @@ Cosa fa:
   1. Titoli: sposta la gerarchia perche' il primo livello sia H2 (H1 = oggetto email).
   2. Dark mode: aggiunge meta color-scheme e genera CSS dark con contrasto WCAG verificato
      (prefers-color-scheme + selettori [data-ogsc]/[data-ogsb] per Outlook.com/app).
-  3. Base: lang, title, alt sulle immagini, role="presentation" sulle tabelle di layout.
+  3. Base: lang, title, role="presentation" sulle tabelle di layout. Le immagini
+     senza alt vengono solo segnalate: cosa debbano dire lo decide una persona
+     (con --decorative-alt ricevono alt="", solo se sono tutte decorative).
   4. Report: contrasto tema chiaro/scuro e punti da rivedere a mano.
 
 Gli originali NON vengono toccati: l'output va in una cartella separata,
@@ -23,6 +25,7 @@ Opzioni:
   --dark-bg "#121212"        sfondo scuro di base
   --dark-text "#E6E6E6"      testo scuro di base
   --palette palette.json     mappa forzata colore chiaro -> scuro, es. {"#0055cc": "#8ab4f8"}
+  --decorative-alt           aggiunge alt="" alle immagini senza alt (solo se decorative)
 
 Requisiti: pip install -r requirements.txt
 """
@@ -193,8 +196,11 @@ def fix_base(soup, cfg, rep):
     for img in soup.find_all("img"):
         src = img.get("src", "")
         if not img.has_attr("alt"):
-            img["alt"] = ""
-            rep.append(f"[rivedi] img senza alt -> alt=\"\" (ok solo se decorativa): {src[:60]}")
+            if cfg.decorative_alt:
+                img["alt"] = ""
+                rep.append(f"[rivedi] img senza alt -> alt=\"\" (--decorative-alt): {src[:60]}")
+            else:
+                rep.append(f"[rivedi] img senza alt: scrivi cosa mostra, o alt=\"\" se è decorativa: {src[:60]}")
         elif img["alt"] and re.search(r"\.(png|jpe?g|gif|svg|webp)$", img["alt"], re.I):
             rep.append(f"[rivedi] alt sembra un nome file: \"{img['alt']}\"")
 
@@ -358,6 +364,8 @@ def main(argv=None):
     ap.add_argument("--dark-bg", default="#121212")
     ap.add_argument("--dark-text", default="#e6e6e6")
     ap.add_argument("--palette", type=pathlib.Path)
+    ap.add_argument("--decorative-alt", action="store_true",
+                    help='aggiunge alt="" alle immagini senza alt (usalo solo se sono decorative)')
     cfg = ap.parse_args(argv)
 
     cfg.dark_bg, cfg.dark_text = parse_color(cfg.dark_bg), parse_color(cfg.dark_text)

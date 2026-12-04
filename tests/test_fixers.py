@@ -81,3 +81,19 @@ def test_fixer_output_passes_the_heading_check(tmp_path):
     accessibility_checker.main([str(tmp_path / "in"), "--out", str(tmp_path / "out"), "--title", "Oggetto"])
     found = check(out(tmp_path, "a.html"))
     assert not [i for i in found if i[2] == "1.3.1" and ("h1" in i[3].lower() or "primo titolo" in i[3])]
+
+
+def test_fixer_lists_missing_alt_instead_of_hiding_the_image(tmp_path):
+    html = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><img src="logo.png"></body></html>'
+    write(tmp_path, "a.html", html)
+    accessibility_checker.main([str(tmp_path / "in"), "--out", str(tmp_path / "out"), "--title", "T"])
+    assert '<img src="logo.png">' in out(tmp_path, "a.html")
+    assert "img senza alt" in out(tmp_path, "report.txt")
+
+
+def test_fixer_adds_empty_alt_only_when_asked(tmp_path):
+    html = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><img src="line.png"></body></html>'
+    write(tmp_path, "a.html", html)
+    accessibility_checker.main([str(tmp_path / "in"), "--out", str(tmp_path / "out"), "--title", "T",
+                                "--decorative-alt"])
+    assert '<img alt="" src="line.png">' in out(tmp_path, "a.html")
