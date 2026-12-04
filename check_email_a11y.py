@@ -12,13 +12,15 @@ from html.parser import HTMLParser
 from a11y_common import (
     BASE_FONT_PX,
     FIRST_HEADING_LEVEL,
-    GENERIC_LINK_TEXT,
     contrast,
     font_px,
     is_bold_weight,
+    link_findings,
     min_contrast,
     parse_color,
 )
+
+LEVELS = {"error": "ERRORE", "warning": "AVVISO", "info": "INFO"}
 
 # PARSER (albero DOM minimo)
 
@@ -326,32 +328,13 @@ def check(html):
                re.fullmatch(r"(img|image|immagine|foto|logo|banner)", alt, re.I):
                 add("AVVISO", img, "1.1.1", f'alt poco significativo: "{alt}"')
 
-    # Link
+    # Link: nome accessibile calcolato in a11y_common, come negli altri script
     for a in root.find_all("a"):
         href = a.attrs.get("href", "").strip()
-        aria = norm(a.attrs.get("aria-label"))
-        text = norm(a.get_text())
-        imgs = [n for n in a.iter() if n.tag == "img"]
-        img_alts = [norm(i.attrs.get("alt")) for i in imgs if norm(i.attrs.get("alt"))]
-        name = aria or norm(" ".join([text] + img_alts))
-
         if not href or href == "#" or href.lower().startswith("javascript:"):
             add("ERRORE", a, "2.4.4", f'Link con href non valido: "{href}"')
-
-        if not name:
-            if imgs and not text:
-                add("ERRORE", a, "2.4.4",
-                    "Link con sola immagine e alt vuoto/mancante: metti un alt che descriva la destinazione")
-            else:
-                add("ERRORE", a, "2.4.4", "Link senza nome accessibile (nessun testo, alt o aria-label)")
-        elif not aria and name.lower() in GENERIC_LINK_TEXT:
-            add("AVVISO", a, "2.4.4", f'Testo link generico: "{name}" → testo più descrittivo o aria-label')
-
-        if aria and text:
-            if text.lower() not in aria.lower():
-                add("ERRORE", a, "2.5.3", f'aria-label "{aria}" non contiene il testo visibile "{text}"')
-            elif aria.lower() == text.lower():
-                add("INFO", a, "-", f'aria-label identico al testo visibile ("{text}"): superfluo')
+        for f in link_findings(a):
+            add(LEVELS[f.severity], a, f.wcag, f.message)
 
         if a.attrs.get("target", "").lower() == "_blank":
             rel = a.attrs.get("rel", "").lower().split()

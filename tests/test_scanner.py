@@ -90,4 +90,4 @@ def test_command_line_writes_the_report(tmp_path):
     (tmp_path / "a.html").write_text(PAGE.format('<a href="/x">clicca qui</a>'), encoding="utf-8")
     out = tmp_path / "report.csv"
     scanner.main([str(tmp_path), "--out", str(out)])
-    assert "Generic accessible name" in out.read_text(encoding="utf-8")
+    assert "Generic link text" in out.read_text(encoding="utf-8")
