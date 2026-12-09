@@ -54,14 +54,14 @@ Every script takes `--help`.
 
 ### Sample output
 
-The scanner on `examples/newsletter.html`:
+The scanner's lines for `examples/newsletter.html`:
 
 ```csv
 Location,Severity,Issue,Evidence
 examples/newsletter.html,WARNING,Missing lang attribute,<html>
 examples/newsletter.html,WARNING,Missing or empty title tag,
 examples/newsletter.html,ERROR,Image missing alt,"<img src=""logo.png"" width=""120""/>"
-examples/newsletter.html,WARNING,Generic accessible name,Click here
+examples/newsletter.html,WARNING,Generic link text (purpose may be clear from context),"""Click here"" | suggested name (from the nearby heading): ""Spring offers"" | <a href=""https://example.com/offers"" style=""color:#0055cc"">Click here</a>"
 examples/newsletter.html,WARNING,"Low contrast (2.85:1, needs 4.5:1)","#999999 on #ffffff, 14px: ""Ten per cent off every order this week."""
 examples/newsletter.html,INFO,No explicit Dark Mode support found,
 ```
@@ -89,13 +89,92 @@ generated:
 | 1.4.10 Reflow | Fixed-width tables with no mobile media query |
 | 1.4.12 Text spacing | Fixed heights on cells that hold text |
 | 2.4.2 Page titled | Missing or empty `<title>` |
-| 2.4.4 Link purpose | Links with no accessible name; generic text such as "click here" or "clicca qui" |
-| 2.5.3 Label in name | `aria-label` that doesn't contain the visible text |
+| 2.4.4 Link purpose | Links with no accessible name; generic text such as "click here", "clicca qui" or "pagina dedicata", shown with its sentence (see [How link names are judged](#how-link-names-are-judged)) |
+| 2.5.3 Label in name | `aria-label` (or `aria-labelledby`) that doesn't contain the visible text; an `aria-label` identical to the text is noted as redundant |
 | 3.1.1 Language of page | `<html>` without `lang` |
 | 4.1.1 Parsing | Unclosed or misnested tags, duplicate ids and attributes |
 
 Plus dark mode support (`color-scheme` meta or a `prefers-color-scheme: dark`
 media query).
+
+## How link names are judged
+
+Every tool works out a link's accessible name with the same function,
+`link_name()` in `a11y_common.py`, in the order screen readers use:
+
+1. `aria-labelledby` (the text of the elements it points to),
+2. `aria-label`, if it isn't blank,
+3. the link's content: its text, nested `<span>`, `<strong>`, `<font>` and so
+   on included, plus the `alt` of images inside it,
+4. `title`.
+
+Spaces, `&nbsp;` and invisible characters are collapsed, Outlook's
+`<!--[if mso]>` comments and `aria-hidden` content are ignored, and an `<a>`
+without `href` is an anchor, not a link. A link is reported as having **no
+accessible name** only when all four are empty.
+
+Take this sentence from a real email:
+
+```html
+Per avere tutte le informazioni sulle voci presenti in fattura,
+visita la <a href="…">pagina dedicata</a>
+```
+
+- The link **has** a name: its own text, "pagina dedicata". It is never
+  reported as missing one.
+- WCAG 2.4.4 (Link Purpose, In Context) lets the purpose come from the link
+  text or from the sentence around it. "pagina dedicata" is on the list of
+  vague link texts (`GENERIC_LINK_TEXT`, with "clicca qui", "scopri di più",
+  "click here", "more"…), so the tools show a warning **with the sentence**,
+  for a person to judge.
+- The warning suggests a name from that sentence, "Informazioni sulle voci
+  presenti in fattura" (see below). The best fix is a descriptive link text,
+  with no `aria-label`: `visita le <a>informazioni sulle voci presenti in
+  fattura</a>`.
+- If the text can't change, a descriptive `aria-label` is an acceptable
+  fallback, as long as it contains the visible text (WCAG 2.5.3 Label in
+  Name): `aria-label="Pagina dedicata alle voci presenti in fattura"`. An
+  `aria-label` that doesn't contain the text is a warning: screen readers
+  read the `aria-label` *instead of* the text, and voice-control users say
+  what they see.
+- An `aria-label` identical to the text adds nothing. It is reported as
+  redundant, and `accessibility_checker.py` removes it (the name read out
+  stays the same).
+
+### Suggested names for generic links
+
+When a link's text is generic, the warning carries a suggested name taken
+from the link's own context, and says where it came from. When the link text
+(or a descriptive `aria-label` that contains it) already says where the link
+goes, there is no warning and no suggestion.
+
+The context is looked for in this order, and only in the link's own block or
+card (the cell, `div` or list item that holds it), never in a heading further
+up the email:
+
+1. a heading (`h1`–`h6`) in the same card or article cell;
+2. the card's title: bold or large text that opens the card, even when it
+   isn't a heading;
+3. the sentence around the link, with the leading verbs and filler removed
+   ("consulta", "visita la", "per avere tutte le"…), a capital first letter and
+   at most 80 characters.
+
+For a link inside running text the sentence is the nearest context, so it
+is tried first. If nothing reliable is found the warning gives a neutral
+recommendation instead ("Il nome accessibile dovrebbe descrivere la
+destinazione o lo scopo del link"; in the CSV: "Replace generic link text with
+a description of the destination page.").
+
+| Link text | Context | Suggested name | Source |
+|---|---|---|---|
+| Clicca qui | "Consulta il regolamento dell'iniziativa: clicca qui" | Regolamento dell'iniziativa | sentence |
+| Scopri di più | a card titled **Offerta Fibra Business** | Offerta Fibra Business | card title |
+| Leggi tutto | an article headed "Nuova apertura sede di Milano" | Nuova apertura sede di Milano | heading |
+| Pagina dedicata | "Per avere tutte le informazioni sulle voci presenti in fattura, visita la pagina dedicata" | Informazioni sulle voci presenti in fattura | sentence |
+
+**Suggestions are for the report only.** No tool writes an `aria-label` or
+rewrites link text, with a suggestion or otherwise: choosing the words that
+describe a destination needs a person. `examples/links.html` shows each case.
 
 ## How it works
 
@@ -128,7 +207,8 @@ pytest
 
 The tests cover the WCAG formulas and one case for each tool, including the
 tricky ones: `background-color` next to `color`, large text, `%` font sizes,
-nested and corrupt ZIPs, Outlook comments, data tables and line endings.
+nested and corrupt ZIPs, Outlook comments, data tables, line endings and link
+names (nested markup, image links, `aria-labelledby`, vague text in context).
 
 ## Language
 

@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>La tua fattura</title>
+<style>@media (max-width: 620px) { .wrap { width: 100% !important; } }</style>
+</head>
+<body style="margin:0">
+<table class="wrap" role="presentation" width="600" cellpadding="0" cellspacing="0">
+  <tr>
+    <td style="padding:24px;font-family:Arial,sans-serif;color:#1a1a1a">
+      <h2 style="font-size:22px">La tua fattura di marzo</h2>
+
+      <!-- 1. Has a name ("pagina dedicata"); vague on its own, clear from the sentence: a warning to review -->
+      <p>Per avere tutte le informazioni sulle voci presenti in fattura, visita la <a href="https://example.com/fattura" style="color:#0055cc">pagina dedicata</a>.</p>
+
+      <!-- 2. Preferred: descriptive link text, no aria-label -->
+      <p>Trovi tutte le <a href="https://example.com/fattura" style="color:#0055cc">informazioni sulle voci presenti in fattura</a> online.</p>
+
+      <!-- 3. Acceptable fallback: descriptive aria-label that contains the visible text (WCAG 2.5.3) -->
+      <p>Visita la <a href="https://example.com/fattura" aria-label="Pagina dedicata alle voci presenti in fattura" style="color:#0055cc">pagina dedicata</a>.</p>
+
+      <!-- 4. Redundant: aria-label equal to the text adds nothing (the fixer removes it) -->
+      <p><a href="https://example.com/fattura" aria-label="Voci in fattura" style="color:#0055cc">Voci in fattura</a></p>
+
+      <!-- 5. Wrong: the aria-label replaces the text and doesn't contain it -->
+      <p><a href="https://example.com/fattura" aria-label="Dettaglio dei costi" style="color:#0055cc">Voci in fattura</a></p>
+
+      <!-- 6. Email markup: the name is in nested span/font, Outlook comments around it -->
+      <p><a href="https://example.com/fattura" style="color:#0055cc"><!--[if mso]><i>&nbsp;</i><![endif]--><span style="color:#0055cc"><font color="#0055cc">Scarica la fattura</font></span><!--[if mso]><i>&nbsp;</i><![endif]--></a></p>
+
+      <!-- 8. Generic text in running text: the name is suggested from the sentence -->
+      <p>Consulta il regolamento dell'iniziativa: <a href="https://example.com/regolamento" style="color:#0055cc">clicca qui</a>.</p>
+
+      <!-- 9. Generic text under an article heading: suggested from the heading -->
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td>
+        <h3 style="font-size:18px">Nuova apertura sede di Milano</h3>
+        <p>Dal 3 marzo ci trovi in via Roma 1.</p>
+        <p><a href="https://example.com/milano" style="color:#0055cc">Leggi tutto</a></p>
+      </td></tr></table>
+
+      <!-- 10. Generic text in a card whose title is bold text, not a heading: suggested from the card title -->
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+        <tr><td><p style="font-size:20px"><strong>Offerta Fibra Business</strong></p><p>Fino a 2,5 Gbit/s per la tua azienda.</p></td></tr>
+        <tr><td><a href="https://example.com/fibra" style="color:#0055cc">Scopri di più</a></td></tr>
+      </table>
+
+      <!-- 11. Generic text with no usable context: a neutral recommendation -->
+      <p><a href="https://example.com/x" style="color:#0055cc">Clicca qui</a></p>
+
+      <!-- 7. Image link: the alt is the name; without it the link has none -->
+      <p><a href="https://example.com/app"><img src="app.png" width="120" alt="Scarica l'app"></a></p>
+      <p><a href="https://example.com/app"><img src="app.png" width="120" alt=""></a></p>
+    </td>
+  </tr>
+</table>
+</body>
+</html>
